@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UIDAI Services Dashboard</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header__inner">
+      <a class="site-brand" href="#" aria-label="UIDAI Home">
+        <span class="site-brand__seal" aria-hidden="true">
+          <span class="seal-ring"></span>
+          <span class="seal-core">UIDAI</span>
+        </span>
+        <span class="site-brand__text">UIDAI</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a class="site-nav__link site-nav__link--active" href="#">My Aadhaar</a>
+        <a class="site-nav__link" href="#">About UIDAI</a>
+        <a class="site-nav__link" href="#">Ecosystem</a>
+        <a class="site-nav__link" href="#">Media &amp; Resources</a>
+        <a class="site-nav__link" href="#">Contact &amp; Support</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="portal-shell">
+    <section class="auth-stage" style="margin-top: 24px;">
+      <div class="audit-card">
+        <div class="audit-card__header">
+          <div>
+            <p class="flow-card__label">Authenticated User</p>
+            <h2>{{ user_name }}</h2>
+          </div>
+          <p>Aadhaar: {{ aadhaar }}</p>
+        </div>
+      </div>
+
+      <div class="auth-stage__inner" style="margin-top: 20px;">
+        <section class="audit-card">
+          <div class="audit-card__header">
+            <div>
+              <p class="flow-card__label">Services</p>
+              <h2>My Aadhaar Services</h2>
+            </div>
+          </div>
+          <div class="log" style="max-height: none;">
+            <div class="log-entry">Address update</div>
+            <div class="log-entry">Download Aadhaar</div>
+            <div class="log-entry">Order Aadhaar PVC card</div>
+            <div class="log-entry">Document update</div>
+            <div class="log-entry">Bank seeding status</div>
+            <div class="log-entry">Lock / Unlock biometrics</div>
+          </div>
+        </section>
+
+        <section class="audit-card">
+          <div class="audit-card__header">
+            <div>
+              <p class="flow-card__label">History</p>
+              <h2>My Transaction History</h2>
+            </div>
+          </div>
+          <div class="log" style="max-height: none;">
+            <div class="log-entry">Payment history: No pending requests</div>
+            <div class="log-entry">Authentication history: Face auth success</div>
+            <div class="log-entry">Aadhaar update history: No recent updates</div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

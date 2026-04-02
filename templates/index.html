@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UIDAI Face Authentication</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header__inner">
+      <a class="site-brand" href="#" aria-label="UIDAI Home">
+        <span class="site-brand__seal" aria-hidden="true">
+          <span class="seal-ring"></span>
+          <span class="seal-core">UIDAI</span>
+        </span>
+        <span class="site-brand__text">UIDAI</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a class="site-nav__link site-nav__link--active" href="#">My Aadhaar</a>
+        <a class="site-nav__link" href="#">About UIDAI</a>
+        <a class="site-nav__link" href="#">Ecosystem</a>
+        <a class="site-nav__link" href="#">Media &amp; Resources</a>
+        <a class="site-nav__link" href="#">Contact &amp; Support</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="portal-shell">
+    <section class="hero-banner hero-banner--thin">
+      <div class="hero-banner__overlay"></div>
+    </section>
+
+    <section class="auth-stage auth-stage--minimal">
+      <div class="auth-stage__inner auth-stage__inner--single">
+        <section class="auth-card">
+          <form id="auth-form" class="auth-form">
+            <label class="sr-only" for="aadhaar">Aadhaar Number</label>
+            <input id="aadhaar" class="auth-input auth-input--aadhaar" type="text" inputmode="numeric" maxlength="12" placeholder="Enter 12-digit Aadhaar number" required>
+
+            <section id="captcha-panel" class="flow-card hidden">
+              <div class="flow-card__header">
+                <div>
+                  <p class="flow-card__label">CAPTCHA</p>
+                  <strong id="captcha-question">Loading CAPTCHA...</strong>
+                </div>
+                <div class="captcha-actions">
+                  <button id="captcha-audio-btn" type="button" class="uidai-btn uidai-btn--ghost">Audio</button>
+                  <button id="captcha-refresh-btn" type="button" class="uidai-btn uidai-btn--ghost">Refresh</button>
+                </div>
+              </div>
+              <div class="flow-card__body">
+                <div id="captcha-canvas-wrap" class="captcha-canvas-wrap"></div>
+                <label class="sr-only" for="captcha-answer">CAPTCHA Answer</label>
+                <input id="captcha-answer" class="auth-input captcha-input--underline" type="text" maxlength="6" autocomplete="off" placeholder="Enter CAPTCHA">
+              </div>
+            </section>
+
+            <button id="start-btn" type="submit" class="uidai-btn uidai-btn--primary">Face Authentication</button>
+          </form>
+
+          <div id="status-banner" class="status-banner info">
+            <span id="status-text">Enter Aadhaar and solve CAPTCHA.</span>
+            <div id="spinner" class="spinner hidden" aria-hidden="true"></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section id="passkey-panel" class="flow-card hidden">
+      <div class="flow-card__header">
+        <div>
+          <p class="flow-card__label">Secure Key Verification</p>
+          <strong>Enter Decryption Key</strong>
+        </div>
+      </div>
+      <div class="flow-card__body">
+        <div class="info-chip">
+          <span>Delivered key (demo)</span>
+          <strong id="delivered-passkey">******</strong>
+        </div>
+        <label class="sr-only" for="passkey-input">Decryption Key</label>
+        <input id="passkey-input" class="auth-input" type="text" maxlength="6" placeholder="Enter decryption key">
+        <div class="attempts">Remaining attempts / timer: <strong id="attempts-left">3 | 30s</strong></div>
+        <button id="passkey-btn" type="button" class="uidai-btn uidai-btn--primary">Confirm Key</button>
+      </div>
+    </section>
+
+    <section id="camera-modal" class="flow-card hidden">
+      <div class="flow-card__header">
+        <div>
+          <p class="flow-card__label">Secure Camera Authentication</p>
+          <strong>Face Liveness Verification</strong>
+        </div>
+      </div>
+      <div class="flow-card__body camera-modal__body">
+        <div class="camera-modal__frame">
+          <video id="camera-video" autoplay muted playsinline></video>
+          <canvas id="camera-overlay"></canvas>
+        </div>
+        <div class="camera-modal__meta">
+          <div class="metric-row">
+            <span>Blink count</span>
+            <strong id="blink-count-value">0 / 3</strong>
+          </div>
+          <div class="metric-row">
+            <span>Liveness</span>
+            <strong id="liveness-status-text">Detecting...</strong>
+          </div>
+          <div class="metric-row">
+            <span>Face match</span>
+            <strong id="face-match-status-text">Pending</strong>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
