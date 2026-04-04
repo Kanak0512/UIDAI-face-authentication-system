@@ -3,11 +3,14 @@ const API_BASES = window.location.port === "5500"
   : [window.location.origin];
 
 let activeApiBase = API_BASES[0];
+const PROD_MODE = window.__UIDAI_PROD__ === true || window.__UIDAI_PROD__ === "true";
+const DEBUG_FLOW_LOGS = !PROD_MODE;
 
 const state = {
   sessionId: null,
   aadhaar: "",
   captchaText: "",
+  captchaVerified: false,
   serverPubPem: "",
   signingPubPem: "",
   hkdfSaltB64: "",
@@ -18,6 +21,7 @@ const state = {
   modelVersion: null,
   modelRuntime: null,
   expectedPasskey: "",
+  keyExpirySeconds: 30,
   attemptsLeft: 3,
   countdown: 30,
   timerHandle: null,
@@ -25,8 +29,15 @@ const state = {
   frameLoopHandle: null,
   frameBusy: false,
   faceModelsReady: false,
+  faceModelsLoadPromise: null,
   eyeState: "open",
+  closedEyeFrames: 0,
+  missedLandmarkFrames: 0,
+  lastRawEAR: 0,
+  lastSmoothEAR: 0,
   blinkCount: 0,
+  continuousFaceFrames: 0,
+  unstableFaceFrames: 0,
   livenessVerified: false,
   spoofDetected: false,
   stillFrameCount: 0,
@@ -35,6 +46,8 @@ const state = {
   strongFaceFrameStreak: 0,
   earHistory: [],
   openEarBaseline: 0,
+  earMin: 999,
+  earMax: 0,
   lastBlinkAt: 0,
   lastMovementAt: 0,
   lastEarLogAt: 0,
@@ -42,8 +55,15 @@ const state = {
   stablePresenceDetected: false,
   stableSinceTs: 0,
   faceStableSinceTs: 0,
+  movementReferenceX: 0,
+  movementDirection: "none",
+  directionalMoveFrames: 0,
   authInProgress: false,
   blocked: false,
+  backendFaceMatchSupported: true,
+  referenceDescriptors: [],
+  referenceDescriptorsAadhaar: "",
+  instructionPanel: null,
   modalBackdrop: null,
   activePopup: null,
 };
@@ -77,25 +97,32 @@ const el = {
 let captchaCanvas = null;
 const CAPTCHA_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const BLINK_TARGET = 1;
-const EAR_CLOSED_THRESHOLD = 0.18;
-const EAR_OPEN_THRESHOLD = 0.22;
 const LIVENESS_TIMEOUT_MS = 45000;
-const EAR_SMOOTHING_WINDOW = 5;
-const BLINK_DEBOUNCE_MS = 650;
-const MIN_TRACKING_CONFIDENCE = 0.45;
-const EAR_RELATIVE_DROP_RATIO = 0.17;
-const EAR_RELATIVE_RECOVERY_RATIO = 0.08;
-const HEAD_MOVEMENT_THRESHOLD = 0.015;
+const EAR_SMOOTHING_WINDOW = 3;
+const BLINK_COOLDOWN_MS = 600;
+const MIN_TRACKING_CONFIDENCE = 0.4;
+const EAR_MIN_CONFIDENCE = 0.2;
+const MAX_MISSED_FRAMES_BEFORE_RESET = 5;
+const EAR_BASELINE_ALPHA = 0.05;
+const EAR_CLOSE_RATIO = 0.78;
+const EAR_OPEN_RATIO = 0.92;
+const HEAD_MOVEMENT_THRESHOLD = 0.05;
 const STABLE_PRESENCE_CONFIDENCE = 0.85;
 const STABLE_PRESENCE_MS = 3500;
 const STABLE_MOTION_THRESHOLD = 0.0035;
 const STABLE_AREA_DELTA_THRESHOLD = 0.012;
 const MIN_LIVENESS_RUNTIME_MS = 4000;
-const FACE_STABILITY_GATE_MS = 2000;
+const FACE_STABILITY_REQUIRED_MS = 1000;
 const MOVEMENT_DEBOUNCE_MS = 700;
+const MAX_STABLE_MOTION = 0.02;
+const MAX_STABLE_AREA_DELTA = 0.05;
+const MAX_UNSTABLE_FRAMES = 10;
 const MODEL_SEPARATOR = "\n__UIDAI_SECURE_MODEL_PAYLOAD__\n";
+const MODEL_CACHE_DB_NAME = "uidai-secure-model-cache-v2";
+const MODEL_CACHE_STORE_NAME = "encrypted_models";
 
 function logStep(message) {
+  if (!DEBUG_FLOW_LOGS) return;
   console.log(`[flow] ${message}`);
 }
 
@@ -161,6 +188,82 @@ function closePopup(panelEl) {
   }
 }
 
+function ensureInstructionPanel() {
+  if (state.instructionPanel && state.instructionPanel.isConnected) {
+    return state.instructionPanel;
+  }
+
+  const panel = document.createElement("section");
+  panel.id = "instruction-panel";
+  panel.className = "hidden";
+  panel.style.maxWidth = "760px";
+  panel.style.width = "calc(100vw - 32px)";
+  panel.style.background = "#ffffff";
+  panel.style.borderRadius = "16px";
+  panel.style.boxShadow = "0 20px 45px rgba(0,0,0,0.2)";
+  panel.style.padding = "24px";
+  panel.style.color = "#12314f";
+  panel.style.border = "1px solid #dbe7f6";
+
+  panel.innerHTML = `
+    <div style="font-size:13px;letter-spacing:0.08em;font-weight:700;color:#496a8a;text-transform:uppercase;">Secure Verification Guidance</div>
+    <h3 style="margin:8px 0 16px 0;font-size:32px;line-height:1.2;color:#0f2c4b;">Before You Start Face Verification</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;">
+      <div style="background:#f7fbff;border:1px solid #dbe7f6;border-radius:12px;padding:14px;">
+        <div style="font-weight:700;margin-bottom:8px;">Face Instructions</div>
+        <ul style="margin:0;padding-left:18px;line-height:1.6;">
+          <li>Sit in a well-lit environment</li>
+          <li>Keep face centered and visible</li>
+          <li>Look straight at the camera, without any movement</li>
+          <li>Only one face in frame</li>
+        </ul>
+      </div>
+      <div style="background:#f7fbff;border:1px solid #dbe7f6;border-radius:12px;padding:14px;">
+        <div style="font-weight:700;margin-bottom:8px;">Do's and Don'ts</div>
+        <div style="font-weight:700;color:#1a7f3b;">Do</div>
+        <ul style="margin:4px 0 8px 0;padding-left:18px;line-height:1.5;">
+          <li>Keep camera ON</li>
+          <li>Stay in frame</li>
+          <li>Ensure proper lighting</li>
+        </ul>
+        <div style="font-weight:700;color:#b1322f;">Don't</div>
+        <ul style="margin:4px 0 0 0;padding-left:18px;line-height:1.5;">
+          <li>No sunglasses/mask</li>
+          <li>No multiple faces</li>
+          <li>No photo/video spoof</li>
+        </ul>
+      </div>
+      <div style="background:#f7fbff;border:1px solid #dbe7f6;border-radius:12px;padding:14px;">
+        <div style="font-weight:700;margin-bottom:8px;">Action Guidance</div>
+        <ul style="margin:0;padding-left:18px;line-height:1.6;">
+          <li>Blink your eyes</li>
+          <li>Turn your head left/right</li>
+        </ul>
+      </div>
+    </div>
+    <button type="button" data-start-verification style="margin-top:18px;width:100%;height:52px;border:0;border-radius:10px;background:#47a84f;color:#fff;font-size:22px;font-weight:700;cursor:pointer;">
+      Start Verification
+    </button>
+  `;
+
+  document.body.appendChild(panel);
+  state.instructionPanel = panel;
+  return panel;
+}
+
+function showInstructionScreen() {
+  return new Promise((resolve) => {
+    const panel = ensureInstructionPanel();
+    const startBtn = panel.querySelector("[data-start-verification]");
+    const onStart = () => {
+      closePopup(panel);
+      resolve(true);
+    };
+    startBtn.addEventListener("click", onStart, { once: true });
+    openPopup(panel);
+  });
+}
+
 function b64ToU8(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
@@ -217,6 +320,14 @@ async function decryptGcm(ciphertextB64, ivB64, key, aadText = "") {
     algo.additionalData = new TextEncoder().encode(aadText);
   }
   return crypto.subtle.decrypt(algo, key, b64ToU8(ciphertextB64));
+}
+
+async function decryptGcmBytes(cipherBytes, ivB64, key, aadText = "") {
+  const algo = { name: "AES-GCM", iv: b64ToU8(ivB64) };
+  if (aadText) {
+    algo.additionalData = new TextEncoder().encode(aadText);
+  }
+  return crypto.subtle.decrypt(algo, key, cipherBytes);
 }
 
 async function sha256Hex(buffer) {
@@ -374,18 +485,16 @@ function euclideanDistance(p1, p2) {
   return Math.hypot(dx, dy);
 }
 
-function computeEAR(eyePoints) {
-  if (!eyePoints || eyePoints.length < 6) return 0;
-  const p1 = eyePoints[0];
-  const p2 = eyePoints[1];
-  const p3 = eyePoints[2];
-  const p4 = eyePoints[3];
-  const p5 = eyePoints[4];
-  const p6 = eyePoints[5];
-  const vertical = euclideanDistance(p2, p6) + euclideanDistance(p3, p5);
-  const horizontal = euclideanDistance(p1, p4) * 2;
+function getEAR(eye) {
+  if (!eye || eye.length < 6) return 0;
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const horizontal = 2.0 * dist(eye[0], eye[3]);
   if (!horizontal) return 0;
-  return vertical / horizontal;
+  return (dist(eye[1], eye[5]) + dist(eye[2], eye[4])) / horizontal;
+}
+
+function updateBlinkUI(count) {
+  updateCameraStatusUI({ blinkCount: count });
 }
 
 function pushEarAndGetSmoothed(earValue) {
@@ -400,12 +509,233 @@ function pushEarAndGetSmoothed(earValue) {
   return sum / state.earHistory.length;
 }
 
+function resetBlinkTrackingState() {
+  state.eyeState = "open";
+  state.closedEyeFrames = 0;
+  state.openEarBaseline = 0;
+  state.earMin = 999;
+  state.earMax = 0;
+  state.lastRawEAR = 0;
+  state.lastSmoothEAR = 0;
+  state.earHistory = [];
+}
+
+function markMissedLivenessFrame(reason) {
+  state.missedLandmarkFrames += 1;
+  if (state.missedLandmarkFrames >= MAX_MISSED_FRAMES_BEFORE_RESET) {
+    // Keep blink state intact during temporary landmark dropouts.
+    logStep(`missed frames=${state.missedLandmarkFrames} reason=${reason || "unknown"}`);
+    state.missedLandmarkFrames = MAX_MISSED_FRAMES_BEFORE_RESET;
+  }
+}
+
+function clearMissedLivenessFrames() {
+  state.missedLandmarkFrames = 0;
+}
+
+function detectBlink(landmarks, confidence = 0) {
+  // Keep blink detection tolerant: ignore only very low-confidence/no-landmark frames.
+  if (!landmarks || (Number.isFinite(confidence) && confidence < EAR_MIN_CONFIDENCE)) {
+    markMissedLivenessFrame("low-confidence-or-missing-landmarks");
+    return {
+      valid: false,
+      rawEAR: state.lastRawEAR || 0,
+      smoothedEAR: state.lastSmoothEAR || 0,
+      phase: state.eyeState,
+      blinkDetected: false,
+      reason: "ear_skipped_low_confidence",
+    };
+  }
+
+  const leftEye = landmarks.getLeftEye();
+  const rightEye = landmarks.getRightEye();
+  const leftEAR = getEAR(leftEye);
+  const rightEAR = getEAR(rightEye);
+  const rawEAR = (leftEAR + rightEAR) / 2;
+
+  if (!Number.isFinite(rawEAR) || rawEAR <= 0.05 || rawEAR >= 0.6) {
+    markMissedLivenessFrame("invalid-ear");
+    return {
+      valid: false,
+      rawEAR: state.lastRawEAR || 0,
+      smoothedEAR: state.lastSmoothEAR || 0,
+      phase: state.eyeState,
+      blinkDetected: false,
+      reason: "ear_invalid",
+    };
+  }
+
+  clearMissedLivenessFrames();
+  const smoothedEAR = pushEarAndGetSmoothed(rawEAR);
+  if (!Number.isFinite(smoothedEAR)) {
+    return {
+      valid: false,
+      rawEAR,
+      smoothedEAR: 0,
+      phase: state.eyeState,
+      blinkDetected: false,
+      reason: "ear_smoothing_unavailable",
+    };
+  }
+
+  state.lastRawEAR = rawEAR;
+  state.lastSmoothEAR = smoothedEAR;
+  const now = Date.now();
+  const prevState = state.eyeState;
+
+  // Dynamic per-user EAR calibration with drift, so stale outliers do not lock thresholds.
+  if (!Number.isFinite(state.earMin) || state.earMin >= 999) {
+    state.earMin = rawEAR;
+  } else if (rawEAR < state.earMin) {
+    state.earMin = rawEAR;
+  } else {
+    state.earMin = state.earMin * 0.98 + rawEAR * 0.02;
+  }
+
+  if (!Number.isFinite(state.earMax) || state.earMax <= 0) {
+    state.earMax = rawEAR;
+  } else if (rawEAR > state.earMax) {
+    state.earMax = rawEAR;
+  } else {
+    state.earMax = state.earMax * 0.98 + rawEAR * 0.02;
+  }
+
+  if (state.earMax < state.earMin) {
+    const mid = (state.earMax + state.earMin) / 2;
+    state.earMin = mid - 0.005;
+    state.earMax = mid + 0.005;
+  }
+
+  const range = state.earMax - state.earMin;
+
+  if (range < 0.02) {
+    if (DEBUG_FLOW_LOGS && now - state.lastEarLogAt > 1000) {
+      state.lastEarLogAt = now;
+      logStep(
+        `blink-calibrating raw=${rawEAR.toFixed(3)} smooth=${smoothedEAR.toFixed(3)} range=${range.toFixed(3)} state=${state.eyeState}`
+      );
+    }
+    return {
+      valid: true,
+      rawEAR,
+      smoothedEAR,
+      phase: state.eyeState,
+      blinkDetected: false,
+      thresholds: { close: 0, open: 0, baseline: state.openEarBaseline, range },
+      reason: "calibrating",
+    };
+  }
+
+  const closeThreshold = state.earMin + range * 0.35;
+  const openThreshold = state.earMin + range * 0.65;
+  const isClosedSignal = rawEAR < closeThreshold;
+  const isOpenSignal = rawEAR > openThreshold;
+  const baseline = state.earMin + range * 0.65;
+  const earDrop = state.earMax - rawEAR;
+  let blinkDetected = false;
+
+  if (DEBUG_FLOW_LOGS && now - state.lastEarLogAt > 1000) {
+    state.lastEarLogAt = now;
+    logStep(
+      `blink-debug raw=${rawEAR.toFixed(3)} smooth=${smoothedEAR.toFixed(3)} min=${state.earMin.toFixed(3)} max=${state.earMax.toFixed(3)} close_th=${closeThreshold.toFixed(3)} open_th=${openThreshold.toFixed(3)} state=${state.eyeState} closed=${isClosedSignal} open=${isOpenSignal}`
+    );
+  }
+
+  if (isClosedSignal) {
+    state.closedEyeFrames += 1;
+    state.eyeState = "closing";
+  } else {
+    if (
+      isOpenSignal &&
+      state.closedEyeFrames >= 1 &&
+      now - state.lastBlinkAt > BLINK_COOLDOWN_MS
+    ) {
+      state.blinkCount += 1;
+      state.lastBlinkAt = now;
+      state.eyeState = "open";
+      blinkDetected = true;
+      updateBlinkUI(state.blinkCount);
+      logStep(`Blink detected: count=${state.blinkCount}`);
+    } else if (isOpenSignal) {
+      state.eyeState = "open";
+    }
+    state.closedEyeFrames = 0;
+  }
+
+  if (DEBUG_FLOW_LOGS && prevState !== state.eyeState) {
+    logStep(`blink-state ${prevState} -> ${state.eyeState}`);
+  }
+
+  return {
+    valid: true,
+    rawEAR,
+    smoothedEAR,
+    earDrop,
+    phase: state.eyeState,
+    blinkDetected,
+    thresholds: { close: closeThreshold, open: openThreshold, baseline },
+    reason: "ok",
+  };
+}
+
+function detectHeadTurn(centerX, frameWidth) {
+  if (!Number.isFinite(centerX) || !Number.isFinite(frameWidth) || frameWidth <= 0) {
+    return { moved: state.movementDetected, deltaX: 0, direction: state.movementDirection, reason: "invalid" };
+  }
+
+  if (state.blinkCount < BLINK_TARGET) {
+    state.movementDetected = false;
+    state.movementDirection = "none";
+    state.directionalMoveFrames = 0;
+    state.movementReferenceX = centerX;
+    return { moved: false, deltaX: 0, direction: "none", reason: "waiting_blink" };
+  }
+
+  if (!state.movementReferenceX) {
+    state.movementReferenceX = centerX;
+  }
+
+  const signedDelta = (centerX - state.movementReferenceX) / frameWidth;
+  const absDelta = Math.abs(signedDelta);
+  const direction = signedDelta > 0 ? "right" : "left";
+
+  if (absDelta >= HEAD_MOVEMENT_THRESHOLD) {
+    if (state.movementDirection === direction) {
+      state.directionalMoveFrames += 1;
+    } else {
+      state.movementDirection = direction;
+      state.directionalMoveFrames = 1;
+    }
+
+    if (
+      !state.movementDetected &&
+      state.directionalMoveFrames >= 2 &&
+      Date.now() - state.lastMovementAt >= MOVEMENT_DEBOUNCE_MS
+    ) {
+      state.movementDetected = true;
+      state.lastMovementAt = Date.now();
+      logStep(`Head movement detected direction=${direction} delta=${absDelta.toFixed(4)}`);
+    }
+  } else if (absDelta < HEAD_MOVEMENT_THRESHOLD * 0.5) {
+    state.movementDirection = "none";
+    state.directionalMoveFrames = 0;
+  }
+
+  return {
+    moved: state.movementDetected,
+    deltaX: absDelta,
+    signedDelta,
+    direction: state.movementDirection,
+    reason: state.movementDetected ? "ok" : "waiting_movement",
+  };
+}
+
 function sigmoid(x) {
   return 1 / (1 + Math.exp(-x));
 }
 
-function inferLivenessScore(features) {
-  const model = state.modelRuntime?.liveness_model;
+function inferLivenessScoreFromManifest(features, manifest) {
+  const model = manifest?.liveness_model;
   if (!model) {
     const fallback = 0.35 + features.motion * 0.9 + features.area_delta * 1.6 + features.blink_score * 0.6;
     return Math.max(0, Math.min(1, fallback));
@@ -427,6 +757,31 @@ function inferLivenessScore(features) {
   }
   return Math.max(0, Math.min(1, sigmoid(dense2)));
 }
+
+const runtimeAdapter = {
+  runtime: "tfjs-manifest-v1",
+  loaded: false,
+  manifest: null,
+  version: null,
+  async loadModel(manifest, plainBuffer) {
+    if (!manifest || typeof manifest !== "object") {
+      throw new Error("Runtime load failed: invalid secure model manifest.");
+    }
+    if (!(plainBuffer instanceof ArrayBuffer) || plainBuffer.byteLength < 5_000_000) {
+      throw new Error("Runtime load failed: invalid decrypted model buffer.");
+    }
+    this.manifest = manifest;
+    this.version = manifest.version || "unknown";
+    this.loaded = true;
+    return { runtime: this.runtime, version: this.version };
+  },
+  infer(features) {
+    if (!this.loaded) {
+      throw new Error("Runtime not loaded.");
+    }
+    return inferLivenessScoreFromManifest(features, this.manifest);
+  },
+};
 
 function waitForVideoReady(videoEl) {
   return new Promise((resolve, reject) => {
@@ -460,7 +815,7 @@ async function clearLegacyModelCache() {
   }
 
   if (!window.indexedDB) return;
-  const dbNames = ["uidai-model-cache", "uidai-secure-model-cache", "tfjs-models"];
+  const dbNames = ["uidai-model-cache", "uidai-secure-model-cache", "tfjs-models", MODEL_CACHE_DB_NAME];
   await Promise.all(
     dbNames.map(
       (dbName) =>
@@ -473,6 +828,76 @@ async function clearLegacyModelCache() {
     )
   );
   logStep("Legacy model cache cleared");
+}
+
+function openModelCacheDb() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) {
+      reject(new Error("IndexedDB is not available in this browser."));
+      return;
+    }
+    const req = indexedDB.open(MODEL_CACHE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(MODEL_CACHE_STORE_NAME)) {
+        const store = db.createObjectStore(MODEL_CACHE_STORE_NAME, { keyPath: "model_id" });
+        store.createIndex("updated_at", "updated_at", { unique: false });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Failed to open model cache DB."));
+  });
+}
+
+async function getCachedEncryptedModel(modelId) {
+  try {
+    const db = await openModelCacheDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(MODEL_CACHE_STORE_NAME, "readonly");
+      const store = tx.objectStore(MODEL_CACHE_STORE_NAME);
+      const req = store.get(modelId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error || new Error("Unable to read encrypted model cache."));
+      tx.oncomplete = () => db.close();
+    });
+  } catch (error) {
+    logStep(`Encrypted cache read failed: ${error.message}`);
+    return null;
+  }
+}
+
+async function putCachedEncryptedModel(record) {
+  const db = await openModelCacheDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(MODEL_CACHE_STORE_NAME, "readwrite");
+    const store = tx.objectStore(MODEL_CACHE_STORE_NAME);
+    store.put(record);
+    tx.oncomplete = () => {
+      db.close();
+      resolve(true);
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error || new Error("Unable to write encrypted model cache."));
+    };
+  });
+}
+
+async function deleteCachedEncryptedModel(modelId) {
+  const db = await openModelCacheDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(MODEL_CACHE_STORE_NAME, "readwrite");
+    const store = tx.objectStore(MODEL_CACHE_STORE_NAME);
+    store.delete(modelId);
+    tx.oncomplete = () => {
+      db.close();
+      resolve(true);
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error || new Error("Unable to delete encrypted model cache."));
+    };
+  });
 }
 
 function updateCameraStatusUI({ blinkCount, livenessText, faceText }) {
@@ -511,16 +936,145 @@ function drawOverlay(faceDetection, overlayText) {
 async function fetchJson(path, options = {}) {
   let lastErr = null;
   for (const base of API_BASES) {
+    const url = `${base}${path}`;
     try {
-      const res = await fetch(`${base}${path}`, options);
-      const payload = await res.json();
+      logStep(`API request: ${url}`);
+      const res = await fetch(url, options);
+      const rawText = await res.text();
+      const preview = (rawText || "").slice(0, 220).replace(/\s+/g, " ").trim();
+      logStep(`API response: ${res.status} ${res.statusText} from ${url}`);
+      if (preview) {
+        logStep(`API raw: ${preview}`);
+      }
+
+      let payload = {};
+      if (rawText) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch (parseError) {
+          if (!res.ok) {
+            payload = {
+              ok: false,
+              error: `Non-JSON API response (${res.status})`,
+              raw_preview: preview,
+              status: res.status,
+            };
+            activeApiBase = base;
+            return { res, payload, rawText, url };
+          }
+          const nonJsonError = new Error(
+            `Invalid JSON from ${url} (${res.status}). Raw response starts with: "${preview || "empty"}"`
+          );
+          nonJsonError.cause = parseError;
+          throw nonJsonError;
+        }
+      }
+
       activeApiBase = base;
-      return { res, payload };
+      return { res, payload, rawText, url };
     } catch (err) {
       lastErr = err;
+      logStep(`API failed at ${url}: ${err.message}`);
     }
   }
   throw new Error(`Backend not reachable. ${lastErr ? lastErr.message : ""}`);
+}
+
+async function fetchBinary(path, options = {}) {
+  let lastErr = null;
+  for (const base of API_BASES) {
+    const url = `${base}${path}`;
+    try {
+      logStep(`Binary request: ${url}`);
+      const res = await fetch(url, options);
+      logStep(`Binary response: ${res.status} ${res.statusText} from ${url}`);
+      activeApiBase = base;
+      return res;
+    } catch (err) {
+      lastErr = err;
+      logStep(`Binary failed at ${url}: ${err.message}`);
+    }
+  }
+  throw new Error(`Binary backend fetch failed. ${lastErr ? lastErr.message : ""}`);
+}
+
+function loadExternalScript(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[data-dynamic-src="${src}"]`);
+    if (existing) {
+      existing.addEventListener("load", () => resolve(true), { once: true });
+      existing.addEventListener("error", () => reject(new Error(`Script failed: ${src}`)), { once: true });
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = src;
+    script.async = true;
+    script.defer = true;
+    script.dataset.dynamicSrc = src;
+    script.onload = () => resolve(true);
+    script.onerror = () => reject(new Error(`Script failed: ${src}`));
+    document.head.appendChild(script);
+  });
+}
+
+async function ensureFaceApiLibraryLoaded() {
+  if (window.faceapi) return;
+  const cdnCandidates = [
+    "https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js",
+    "https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js",
+  ];
+  let lastError = null;
+  for (const src of cdnCandidates) {
+    try {
+      await loadExternalScript(src);
+      if (window.faceapi) {
+        logStep(`face-api.js loaded from ${src}`);
+        return;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw new Error(`face-api.js failed to load. ${lastError ? lastError.message : ""}`.trim());
+}
+
+async function validateFaceVerificationDependencies() {
+  const runtimeStatusPaths = ["/api/runtime/status", "/api/runtime-status", "/runtime-status", "/health"];
+  let lastError = null;
+
+  for (const path of runtimeStatusPaths) {
+    try {
+      const { res, payload } = await fetchJson(path);
+      if (!res.ok) {
+        const msg = payload?.error || `Runtime status request failed (${res.status})`;
+        lastError = new Error(msg);
+        logStep(`Runtime status fallback: ${path} -> ${msg}`);
+        continue;
+      }
+
+      // If this endpoint reports dependency health, enforce it.
+      if (typeof payload.face_verification_ready === "boolean" && !payload.face_verification_ready) {
+        const missing = Array.isArray(payload.missing_dependencies) ? payload.missing_dependencies.join(", ") : "unknown";
+        state.backendFaceMatchSupported = false;
+        logStep(`Backend face verification unavailable (${missing}). Using browser fallback.`);
+        return;
+      }
+
+      // Accept either explicit {ok:true} or {status:"ok"} style contracts.
+      if (payload.ok === true || payload.status === "ok") {
+        state.backendFaceMatchSupported = true;
+        logStep(`Runtime status validated via ${path}`);
+        return;
+      }
+
+      lastError = new Error(payload?.error || `Unexpected runtime status payload from ${path}`);
+    } catch (error) {
+      lastError = error;
+      logStep(`Runtime status check failed at ${path}: ${error.message}`);
+    }
+  }
+
+  throw new Error(lastError?.message || "Unable to validate runtime dependencies.");
 }
 
 function ensureCaptchaCanvas() {
@@ -637,12 +1191,14 @@ function resetSessionState() {
   state.sessionId = null;
   state.aadhaar = "";
   state.captchaText = "";
+  state.captchaVerified = false;
   state.serverPubPem = "";
   state.signingPubPem = "";
   state.hkdfSaltB64 = "";
   state.ecdhKeys = null;
   state.sessionKey = null;
   state.expectedPasskey = "";
+  state.keyExpirySeconds = 30;
 }
 
 function stopKeyTimer() {
@@ -656,9 +1212,9 @@ function updateAttemptTimerText() {
   el.attemptsLeft.textContent = `${state.attemptsLeft} | ${Math.max(0, state.countdown)}s`;
 }
 
-function startKeyTimer() {
+function startKeyTimer(expirySeconds = state.keyExpirySeconds || 30) {
   stopKeyTimer();
-  state.countdown = 30;
+  state.countdown = Math.max(10, Number(expirySeconds) || 30);
   updateAttemptTimerText();
   state.timerHandle = setInterval(() => {
     state.countdown -= 1;
@@ -667,9 +1223,10 @@ function startKeyTimer() {
       stopKeyTimer();
       el.passkeyInput.disabled = true;
       el.passkeyBtn.disabled = true;
-      setStatus("Key entry timed out. Session invalid.", "error", false);
+      state.expectedPasskey = "";
+      state.sessionKey = null;
+      setStatus("Key entry timed out. Session still active. Request a new key.", "error", false);
       closePopup(el.passkeyPanel);
-      resetSessionState();
       logStep("Key timeout");
     }
   }, 1000);
@@ -693,7 +1250,13 @@ function validateAadhaarInput(aadhaar) {
 
 function resetLivenessState() {
   state.eyeState = "open";
+  state.closedEyeFrames = 0;
+  state.missedLandmarkFrames = 0;
+  state.lastRawEAR = 0;
+  state.lastSmoothEAR = 0;
   state.blinkCount = 0;
+  state.continuousFaceFrames = 0;
+  state.unstableFaceFrames = 0;
   state.livenessVerified = false;
   state.spoofDetected = false;
   state.stillFrameCount = 0;
@@ -702,10 +1265,15 @@ function resetLivenessState() {
   state.strongFaceFrameStreak = 0;
   state.earHistory = [];
   state.openEarBaseline = 0;
+  state.earMin = 999;
+  state.earMax = 0;
   state.lastBlinkAt = 0;
   state.lastMovementAt = 0;
   state.lastEarLogAt = 0;
   state.movementDetected = false;
+  state.movementReferenceX = 0;
+  state.movementDirection = "none";
+  state.directionalMoveFrames = 0;
   state.stablePresenceDetected = false;
   state.stableSinceTs = 0;
   state.faceStableSinceTs = 0;
@@ -735,14 +1303,34 @@ function stopCameraStream() {
 
 async function ensureFaceApiModelsReady() {
   if (state.faceModelsReady) return;
-  if (!window.faceapi) {
-    throw new Error("face-api.js is not available in browser.");
+  if (state.faceModelsLoadPromise) {
+    await state.faceModelsLoadPromise;
+    return;
   }
-  const modelUrl = `${activeApiBase}/models`;
-  await faceapi.nets.tinyFaceDetector.loadFromUri(modelUrl);
-  await faceapi.nets.faceLandmark68Net.loadFromUri(modelUrl);
-  state.faceModelsReady = true;
-  logStep("Face landmark models loaded");
+
+  state.faceModelsLoadPromise = (async () => {
+    await ensureFaceApiLibraryLoaded();
+    const modelUrl = `${activeApiBase}/models`;
+    try {
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri(modelUrl),
+        faceapi.nets.faceLandmark68Net.loadFromUri(modelUrl),
+        // Keep recognition net preloaded so future descriptor matching can run without extra delay.
+        faceapi.nets.faceRecognitionNet.loadFromUri(modelUrl),
+      ]);
+    } catch (error) {
+      throw new Error(`Face model loading failed from ${modelUrl}: ${error.message}`);
+    }
+    state.faceModelsReady = true;
+    logStep("Face landmark models loaded");
+  })();
+
+  try {
+    await state.faceModelsLoadPromise;
+  } catch (error) {
+    state.faceModelsLoadPromise = null;
+    throw error;
+  }
 }
 
 async function loadSecureModelOnce() {
@@ -754,58 +1342,118 @@ async function loadSecureModelOnce() {
     throw new Error("Session key missing. Restart authentication.");
   }
 
-  logStep("Loading encrypted model bundle");
-  const { res, payload } = await fetchJson(
-    `/api/model/secure?session_id=${encodeURIComponent(state.sessionId)}&include_blob=1`
+  logStep("Loading encrypted model metadata");
+  const { res: statusRes, payload: statusPayload } = await fetchJson(
+    `/api/model/status?session_id=${encodeURIComponent(state.sessionId)}`
   );
-  if (!res.ok || !payload.ok) {
-    throw new Error(payload.error || "Unable to fetch secure model.");
+  if (!statusRes.ok || !statusPayload.ok) {
+    throw new Error(statusPayload.error || "Unable to fetch model status.");
   }
 
-  const requiredFields = ["wrapped_key", "wrap_iv", "model_ciphertext", "model_iv", "hash"];
-  for (const field of requiredFields) {
-    if (!payload[field]) {
-      throw new Error(`Secure model response missing ${field}.`);
-    }
+  const { res: wrapRes, payload: wrapPayload } = await fetchJson(
+    `/api/model/wrap-key?session_id=${encodeURIComponent(state.sessionId)}`
+  );
+  if (!wrapRes.ok || !wrapPayload.ok) {
+    throw new Error(wrapPayload.error || "Unable to fetch wrapped model key.");
   }
 
   try {
-    const cipherBytes = b64ToU8(payload.model_ciphertext);
-    logStep(`Encrypted model bytes=${cipherBytes.byteLength}`);
-    if (payload.cipher_hash) {
-      const computedCipherHash = await sha256Hex(cipherBytes.buffer);
-      logStep(`Cipher hash expected=${payload.cipher_hash} actual=${computedCipherHash}`);
-      if (computedCipherHash.toLowerCase() !== String(payload.cipher_hash).toLowerCase()) {
-        throw new Error("Encrypted model hash mismatch.");
+    const modelId = String(statusPayload.model_id || "");
+    const expectedVersion = String(statusPayload.version || "");
+    const expectedHash = String(statusPayload.hash || "").toLowerCase();
+    const expectedCipherHash = String(statusPayload.cipher_hash || "").toLowerCase();
+
+    let encryptedRecord = await getCachedEncryptedModel(modelId);
+    const cacheValid =
+      encryptedRecord &&
+      encryptedRecord.version === expectedVersion &&
+      String(encryptedRecord.hash || "").toLowerCase() === expectedHash &&
+      String(encryptedRecord.cipher_hash || "").toLowerCase() === expectedCipherHash &&
+      encryptedRecord.model_iv &&
+      encryptedRecord.cipher_bytes instanceof ArrayBuffer;
+
+    if (cacheValid) {
+      logStep(`Encrypted model cache hit version=${encryptedRecord.version}`);
+    } else {
+      if (encryptedRecord) {
+        logStep("Encrypted model cache stale/corrupt, refetching...");
+        await deleteCachedEncryptedModel(modelId);
       }
+
+      let cipherBytes = null;
+      let modelIv = "";
+      try {
+        const binaryRes = await fetchBinary(`/api/model/secure.bin?session_id=${encodeURIComponent(state.sessionId)}`);
+        if (!binaryRes.ok) {
+          throw new Error(`Binary endpoint failed (${binaryRes.status}).`);
+        }
+        const arrayBuffer = await binaryRes.arrayBuffer();
+        cipherBytes = arrayBuffer;
+        modelIv = String(binaryRes.headers.get("X-Model-IV") || "");
+        if (!modelIv) {
+          throw new Error("Missing model IV in secure binary headers.");
+        }
+        logStep(`Encrypted model downloaded via binary bytes=${arrayBuffer.byteLength}`);
+      } catch (binaryError) {
+        logStep(`Binary delivery fallback: ${binaryError.message}`);
+        const { res: jsonRes, payload: jsonPayload } = await fetchJson(
+          `/api/model/secure?session_id=${encodeURIComponent(state.sessionId)}&include_blob=1`
+        );
+        if (!jsonRes.ok || !jsonPayload.ok) {
+          throw new Error(jsonPayload.error || "Unable to fetch secure model payload.");
+        }
+        cipherBytes = b64ToU8(jsonPayload.model_ciphertext).buffer;
+        modelIv = String(jsonPayload.model_iv || "");
+      }
+
+      encryptedRecord = {
+        model_id: modelId,
+        version: expectedVersion,
+        hash: expectedHash,
+        cipher_hash: expectedCipherHash,
+        model_iv: modelIv,
+        cipher_bytes: cipherBytes,
+        updated_at: Date.now(),
+      };
+      await putCachedEncryptedModel(encryptedRecord);
+      logStep(`Encrypted model cached id=${modelId} version=${expectedVersion}`);
     }
 
-    const rawContentKey = await decryptGcm(payload.wrapped_key, payload.wrap_iv, state.sessionKey, state.sessionId);
+    const cipherBytes = new Uint8Array(encryptedRecord.cipher_bytes);
+    const computedCipherHash = await sha256Hex(cipherBytes.buffer);
+    logStep(`Cipher hash expected=${expectedCipherHash} actual=${computedCipherHash}`);
+    if (expectedCipherHash && computedCipherHash.toLowerCase() !== expectedCipherHash) {
+      await deleteCachedEncryptedModel(modelId);
+      throw new Error("Encrypted model hash mismatch.");
+    }
+
+    const rawContentKey = await decryptGcm(wrapPayload.wrapped_key, wrapPayload.wrap_iv, state.sessionKey, state.sessionId);
     const contentKey = await crypto.subtle.importKey("raw", rawContentKey, { name: "AES-GCM" }, false, ["decrypt"]);
-    const plainBuffer = await decryptGcm(payload.model_ciphertext, payload.model_iv, contentKey);
+    const plainBuffer = await decryptGcmBytes(cipherBytes, encryptedRecord.model_iv, contentKey);
     const plainBytes = new Uint8Array(plainBuffer);
     logStep(`Decrypted model size=${plainBytes.byteLength}`);
+
     if ((plainBuffer.byteLength || 0) < 5_000_000) {
       throw new Error(`Secure model size too small (${plainBuffer.byteLength} bytes).`);
     }
-    if (payload.size_bytes && Number(payload.size_bytes) !== plainBytes.byteLength) {
-      throw new Error(`Model size mismatch expected=${payload.size_bytes} actual=${plainBytes.byteLength}.`);
+    if (statusPayload.size_bytes && Number(statusPayload.size_bytes) !== plainBytes.byteLength) {
+      throw new Error(`Model size mismatch expected=${statusPayload.size_bytes} actual=${plainBytes.byteLength}.`);
     }
 
     const previewText = new TextDecoder().decode(plainBytes.subarray(0, Math.min(50, plainBytes.length)));
     logStep(`Decrypted preview="${previewText.replace(/\s+/g, " ").trim()}"`);
 
     const computedHash = await sha256Hex(plainBuffer);
-    logStep(`Plain hash expected=${payload.hash} actual=${computedHash}`);
-    if (computedHash.toLowerCase() !== String(payload.hash).toLowerCase()) {
+    logStep(`Plain hash expected=${expectedHash} actual=${computedHash}`);
+    if (expectedHash && computedHash.toLowerCase() !== expectedHash) {
       throw new Error("Model integrity verification failed (hash mismatch).");
     }
 
-    if (state.signingPubPem && payload.signature) {
-      if (payload.signature_format) {
-        logStep(`Signature format from backend=${payload.signature_format}`);
+    if (state.signingPubPem && wrapPayload.signature) {
+      if (wrapPayload.signature_format) {
+        logStep(`Signature format from backend=${wrapPayload.signature_format}`);
       }
-      const signatureResult = await verifyModelSignature(computedHash, payload.signature, state.signingPubPem);
+      const signatureResult = await verifyModelSignature(computedHash, wrapPayload.signature, state.signingPubPem);
       logStep(`Signature check format=${signatureResult.format} ok=${signatureResult.ok}`);
       if (!signatureResult.ok) {
         throw new Error("Model signature verification failed.");
@@ -819,16 +1467,19 @@ async function loadSecureModelOnce() {
       throw new Error("Model JSON manifest is invalid.");
     }
 
+    const runtimeLoad = await runtimeAdapter.loadModel(manifest, plainBuffer);
     state.modelPlainBuffer = plainBuffer;
-    state.modelVersion = payload.version || manifest.version || "unknown";
-    state.modelRuntime = manifest;
+    state.modelVersion = expectedVersion || runtimeLoad.version || manifest.version || "unknown";
+    state.modelRuntime = runtimeLoad;
     state.modelLoaded = true;
-    logStep(`Model loaded in-memory version=${state.modelVersion} bytes=${plainBuffer.byteLength}`);
+    logStep(`Model runtime loaded=${runtimeLoad.runtime} version=${state.modelVersion} bytes=${plainBuffer.byteLength}`);
   } catch (error) {
     await clearLegacyModelCache();
     state.modelLoaded = false;
     state.modelPlainBuffer = null;
     state.modelRuntime = null;
+    runtimeAdapter.loaded = false;
+    runtimeAdapter.manifest = null;
     throw error;
   }
 }
@@ -867,6 +1518,12 @@ async function openCameraModalAndStream() {
     const h = el.cameraVideo.videoHeight || 480;
     el.cameraOverlay.width = w;
     el.cameraOverlay.height = h;
+    updateCameraStatusUI({
+      blinkCount: state.blinkCount,
+      livenessText: "Camera Ready",
+      faceText: "Loading models...",
+    });
+    drawOverlay(null, "Camera ready");
     logStep("Camera started");
   } catch (error) {
     closeCameraModal();
@@ -891,6 +1548,101 @@ async function callIdentityMatch(frameDataUrl) {
   return payload;
 }
 
+function isMissingBackendFaceVerificationError(message) {
+  const text = String(message || "").toLowerCase();
+  return text.includes("face verification dependencies are missing");
+}
+
+async function loadAadhaarReferenceDescriptors(detectorOpts) {
+  if (
+    state.referenceDescriptorsAadhaar === state.aadhaar &&
+    Array.isArray(state.referenceDescriptors) &&
+    state.referenceDescriptors.length
+  ) {
+    return state.referenceDescriptors;
+  }
+
+  const { res, payload } = await fetchJson(
+    `/api/aadhaar-images?session_id=${encodeURIComponent(state.sessionId)}&aadhaar=${encodeURIComponent(state.aadhaar)}`
+  );
+  if (!res.ok || !payload.ok || !Array.isArray(payload.images)) {
+    throw new Error(payload?.error || "Unable to load Aadhaar reference images.");
+  }
+
+  const descriptors = [];
+  for (const imagePath of payload.images) {
+    const imageUrl = imagePath.startsWith("http") ? imagePath : `${activeApiBase}${imagePath}`;
+    try {
+      const img = await faceapi.fetchImage(imageUrl);
+      const detection = await faceapi
+        .detectSingleFace(img, detectorOpts)
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+      if (detection?.descriptor) {
+        descriptors.push(detection.descriptor);
+      }
+    } catch (error) {
+      logStep(`Reference descriptor skip: ${imageUrl} -> ${error.message}`);
+    }
+  }
+
+  if (!descriptors.length) {
+    throw new Error("No usable Aadhaar reference descriptors found.");
+  }
+
+  state.referenceDescriptors = descriptors;
+  state.referenceDescriptorsAadhaar = state.aadhaar;
+  logStep(`Loaded ${descriptors.length} Aadhaar reference descriptors (browser fallback).`);
+  return descriptors;
+}
+
+async function callIdentityMatchWithFallback(detectorOpts) {
+  try {
+    const frameDataUrl = captureFrameAsDataUrl(el.cameraVideo);
+    const backendResult = await callIdentityMatch(frameDataUrl);
+    state.backendFaceMatchSupported = true;
+    return backendResult;
+  } catch (error) {
+    if (!isMissingBackendFaceVerificationError(error.message)) {
+      throw error;
+    }
+
+    state.backendFaceMatchSupported = false;
+    logStep("Backend face verification unavailable. Switching to browser descriptor matching.");
+
+    const references = await loadAadhaarReferenceDescriptors(detectorOpts);
+    const live = await faceapi
+      .detectSingleFace(el.cameraVideo, detectorOpts)
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+
+    if (!live?.descriptor) {
+      throw new Error("Live face descriptor could not be generated.");
+    }
+
+    const distances = references.map((ref) => faceapi.euclideanDistance(ref, live.descriptor));
+    const minDistance = Math.min(...distances);
+    const threshold = 0.62;
+    const matched = minDistance <= threshold;
+
+    logStep(
+      `Browser fallback identity match distance=${minDistance.toFixed(4)} threshold=${threshold.toFixed(2)} matched=${matched}`
+    );
+
+    return {
+      ok: true,
+      matched,
+      distance: minDistance,
+      threshold,
+      compared_count: references.length,
+      user: {
+        name: "UIDAI User",
+        aadhaar: state.aadhaar,
+      },
+    };
+  }
+}
+
 async function reportFinalAuthResult(matchPayload, livenessScore) {
   const { res, payload } = await fetchJson("/api/auth/result", {
     method: "POST",
@@ -911,14 +1663,25 @@ function closeCameraModal() {
 }
 
 async function runCameraLivenessAndMatch() {
-  await ensureFaceApiModelsReady();
-  await openCameraModalAndStream();
-  logStep("Inference running");
-  setStatus("Initializing liveness...", "info", false);
+  // Start camera first, then keep model/dependency load in parallel.
+  const cameraStartPromise = openCameraModalAndStream();
+  let backgroundLoadError = null;
+  const backgroundInitPromise = validateFaceVerificationDependencies()
+    .then(() => ensureFaceApiModelsReady())
+    .then(() => {
+      logStep("Background model load complete");
+    })
+    .catch((error) => {
+      backgroundLoadError = error;
+    });
+
+  await cameraStartPromise;
+  logStep("Camera ready, waiting for model dependencies...");
+  setStatus("Camera ready. Loading detection models...", "info", false);
 
   const detectorOpts = new faceapi.TinyFaceDetectorOptions({
     inputSize: 320,
-    scoreThreshold: 0.35,
+    scoreThreshold: 0.4,
   });
 
   const startedAt = performance.now();
@@ -950,48 +1713,47 @@ async function runCameraLivenessAndMatch() {
       if (!state.frameBusy) {
         state.frameBusy = true;
         try {
+          if (backgroundLoadError) {
+            throw backgroundLoadError;
+          }
+
+          if (!state.faceModelsReady) {
+            updateCameraStatusUI({
+              blinkCount: state.blinkCount,
+              livenessText: "Camera Ready",
+              faceText: "Loading models...",
+            });
+            drawOverlay(null, "Camera ready - loading models");
+            state.frameBusy = false;
+            state.frameLoopHandle = requestAnimationFrame(tick);
+            return;
+          }
+
           const elapsed = performance.now() - startedAt;
           if (!state.livenessVerified && elapsed > LIVENESS_TIMEOUT_MS) {
             throw new Error("Liveness timeout. Please retry authentication.");
           }
 
-          const detections = await faceapi
-            .detectAllFaces(el.cameraVideo, detectorOpts)
+          const detection = await faceapi
+            .detectSingleFace(el.cameraVideo, detectorOpts)
             .withFaceLandmarks();
 
-          if (!detections.length) {
-            state.strongFaceFrameStreak = 0;
-            state.earHistory = [];
+          if (!detection) {
+            state.continuousFaceFrames = 0;
             state.faceStableSinceTs = 0;
+            markMissedLivenessFrame("no-face");
             updateCameraStatusUI({
-              livenessText: "Initializing liveness...",
+              livenessText: "Align your face in the frame",
               faceText: "No face detected",
             });
-            drawOverlay(null, "No face detected");
-          } else if (detections.length > 1) {
-            state.strongFaceFrameStreak = 0;
-            state.earHistory = [];
-            state.faceStableSinceTs = 0;
-            updateCameraStatusUI({
-              livenessText: "Initializing liveness...",
-              faceText: "Multiple faces detected",
-            });
-            drawOverlay(null, "Show only one face");
+            drawOverlay(null, "Align your face in the frame");
           } else {
-            const detection = detections[0];
             const confidence = Number(detection?.detection?.score ?? 0);
             const confidenceText = confidence.toFixed(2);
             if (!state.lastFaceCenter) {
               logStep("Face detected");
             }
 
-            const landmarks = detection.landmarks;
-            const leftEye = landmarks.getLeftEye();
-            const rightEye = landmarks.getRightEye();
-            const leftEAR = computeEAR(leftEye);
-            const rightEAR = computeEAR(rightEye);
-            const rawEAR = (leftEAR + rightEAR) / 2;
-            const smoothedEAR = pushEarAndGetSmoothed(rawEAR);
             const nowTs = performance.now();
 
             const box = detection.detection.box;
@@ -1006,82 +1768,88 @@ async function runCameraLivenessAndMatch() {
               areaDelta = Math.abs(area - state.lastFaceArea) / Math.max(1, state.lastFaceArea || area);
             }
 
-            if (confidence >= MIN_TRACKING_CONFIDENCE) {
-              if (!state.faceStableSinceTs) state.faceStableSinceTs = nowTs;
+            state.continuousFaceFrames += 1;
+            const stableFrame = motion <= MAX_STABLE_MOTION && areaDelta <= MAX_STABLE_AREA_DELTA;
+
+            if (confidence >= MIN_TRACKING_CONFIDENCE && stableFrame) {
+              if (!state.faceStableSinceTs) {
+                state.faceStableSinceTs = nowTs;
+              }
+              state.unstableFaceFrames = Math.max(0, state.unstableFaceFrames - 1);
             } else {
               state.faceStableSinceTs = 0;
+              if (!stableFrame) {
+                state.unstableFaceFrames += 1;
+              }
             }
-            const stableGateReady = Boolean(state.faceStableSinceTs) && (nowTs - state.faceStableSinceTs >= FACE_STABILITY_GATE_MS);
+
+            if (state.unstableFaceFrames >= MAX_UNSTABLE_FRAMES) {
+              state.spoofDetected = true;
+              throw new Error("Spoof detected: unstable face box.");
+            }
+
+            const stableGateReady =
+              Boolean(state.faceStableSinceTs) &&
+              (nowTs - state.faceStableSinceTs >= FACE_STABILITY_REQUIRED_MS) &&
+              state.continuousFaceFrames >= 10;
             const runtimeReady = elapsed >= MIN_LIVENESS_RUNTIME_MS;
 
-            if (
-              stableGateReady &&
-              !state.movementDetected &&
-              motion > HEAD_MOVEMENT_THRESHOLD &&
-              nowTs - state.lastMovementAt >= MOVEMENT_DEBOUNCE_MS
-            ) {
-              state.movementDetected = true;
-              state.lastMovementAt = nowTs;
-              logStep("Head movement detected");
+            let blinkInfo = {
+              valid: false,
+              rawEAR: state.lastRawEAR || 0,
+              smoothedEAR: state.lastSmoothEAR || 0,
+              phase: state.eyeState,
+              blinkDetected: false,
+              reason: "no-landmarks",
+            };
+            if (detection.landmarks) {
+              blinkInfo = detectBlink(detection.landmarks, confidence);
+            } else {
+              markMissedLivenessFrame("missing-landmarks");
             }
+            const rawEAR = blinkInfo.rawEAR;
+            const smoothEAR = blinkInfo.smoothedEAR;
 
-            if (stableGateReady && confidence >= MIN_TRACKING_CONFIDENCE && Number.isFinite(smoothedEAR)) {
-              if (state.openEarBaseline <= 0) {
-                state.openEarBaseline = smoothedEAR;
-              } else if (state.eyeState === "open") {
-                state.openEarBaseline = state.openEarBaseline * 0.9 + smoothedEAR * 0.1;
-              }
-
-              const dynamicClose = Math.min(
-                EAR_CLOSED_THRESHOLD,
-                state.openEarBaseline * (1 - EAR_RELATIVE_DROP_RATIO)
-              );
-              const dynamicOpen = Math.max(
-                EAR_OPEN_THRESHOLD,
-                state.openEarBaseline * (1 - EAR_RELATIVE_RECOVERY_RATIO)
-              );
-
-              if (state.eyeState === "open" && smoothedEAR < dynamicClose) {
-                state.eyeState = "closed";
-              } else if (state.eyeState === "closed" && smoothedEAR > dynamicOpen) {
-                state.eyeState = "open";
-                if (nowTs - state.lastBlinkAt >= BLINK_DEBOUNCE_MS) {
-                  state.blinkCount += 1;
-                  state.lastBlinkAt = nowTs;
-                  logStep(`Blink detected (${state.blinkCount})`);
-                }
-              }
-            }
+            const movementInfo = detectHeadTurn(center.x, Math.max(1, el.cameraOverlay.width || 640));
+            const blinkPassed = state.blinkCount >= BLINK_TARGET;
+            const movementPassed = movementInfo.moved;
 
             const blinkScore = Math.min(1, state.blinkCount / BLINK_TARGET);
-            const livenessScore = inferLivenessScore({
+            const livenessFeatures = {
               motion,
               area_delta: areaDelta,
               blink_score: blinkScore,
-            });
+            };
+            const livenessScore = runtimeAdapter.loaded
+              ? runtimeAdapter.infer(livenessFeatures)
+              : inferLivenessScoreFromManifest(livenessFeatures, null);
 
-            const blinkSignal = state.blinkCount >= BLINK_TARGET;
-            const movementSignal = state.movementDetected;
-            state.livenessVerified = runtimeReady && (blinkSignal || movementSignal);
+            state.livenessVerified =
+              runtimeReady &&
+              stableGateReady &&
+              confidence >= MIN_TRACKING_CONFIDENCE &&
+              blinkPassed &&
+              !state.spoofDetected;
 
             let livenessText = "Initializing liveness...";
             if (state.livenessVerified) {
-              const passedBy = blinkSignal ? "Blink detected [OK]" : "Head movement detected [OK]";
-              livenessText = `Liveness Passed [OK] (${passedBy})`;
+              livenessText = "Verifying...";
             } else if (confidence < MIN_TRACKING_CONFIDENCE) {
-              livenessText = "Initializing liveness...";
+              livenessText = "Align your face in the frame";
             } else if (!stableGateReady) {
-              const waitMs = Math.max(0, FACE_STABILITY_GATE_MS - (nowTs - state.faceStableSinceTs));
+              const waitMs = Math.max(0, FACE_STABILITY_REQUIRED_MS - (nowTs - state.faceStableSinceTs));
               livenessText = `Hold still... ${Math.ceil(waitMs / 100) / 10}s`;
             } else if (!runtimeReady) {
               const remainingMs = Math.max(0, MIN_LIVENESS_RUNTIME_MS - elapsed);
               if (remainingMs <= 1200) {
-                livenessText = "Almost done...";
+                livenessText = "Hold still";
               } else {
-                livenessText = "Detecting face movement...";
+                livenessText = "Hold still";
               }
+            } else if (!blinkPassed) {
+              livenessText = "Please blink your eyes";
             } else {
-              livenessText = "Detecting face movement...";
+              livenessText = "Verifying...";
             }
 
             updateCameraStatusUI({
@@ -1090,31 +1858,34 @@ async function runCameraLivenessAndMatch() {
               faceText: `Face Detected (${confidenceText})`,
             });
 
+            const failReasons = [];
+            if (confidence < MIN_TRACKING_CONFIDENCE) failReasons.push("low_conf");
+            if (!stableGateReady) failReasons.push("stability_gate");
+            if (!runtimeReady) failReasons.push("runtime_gate");
+            if (!blinkPassed) failReasons.push("blink_missing");
+            if (!blinkInfo.valid) failReasons.push(blinkInfo.reason || "ear_invalid");
+
             drawOverlay(
               detection.detection,
               state.livenessVerified
-                ? "Liveness Passed [OK]"
-                : movementSignal
-                ? "Head movement detected [OK]"
-                : blinkSignal
+                ? "Verifying..."
+                : blinkPassed && movementPassed
+                ? "Verifying..."
+                : blinkPassed
                 ? "Blink detected [OK]"
                 : `Face detected ${confidenceText}`
             );
 
-            if (nowTs - state.lastEarLogAt >= 600) {
-              logStep(
-                `EAR raw=${rawEAR.toFixed(3)} smooth=${Number.isFinite(smoothedEAR) ? smoothedEAR.toFixed(3) : "n/a"} conf=${confidenceText} motion=${motion.toFixed(4)} blink=${state.blinkCount} move=${movementSignal} gate=${stableGateReady} runtime=${runtimeReady}`
-              );
-              state.lastEarLogAt = nowTs;
-            }
+            logStep(
+              `frame conf=${confidenceText} ear_raw=${Number.isFinite(rawEAR) ? rawEAR.toFixed(3) : "n/a"} ear_smooth=${Number.isFinite(smoothEAR) ? smoothEAR.toFixed(3) : "n/a"} ear_drop=${Number.isFinite(blinkInfo.earDrop) ? blinkInfo.earDrop.toFixed(3) : "n/a"} close_th=${blinkInfo.thresholds?.close?.toFixed ? blinkInfo.thresholds.close.toFixed(3) : "n/a"} open_th=${blinkInfo.thresholds?.open?.toFixed ? blinkInfo.thresholds.open.toFixed(3) : "n/a"} phase=${blinkInfo.phase} blink=${state.blinkCount} motion=${motion.toFixed(4)} move_x=${Number.isFinite(movementInfo.deltaX) ? movementInfo.deltaX.toFixed(4) : "n/a"} fail=${failReasons.length ? failReasons.join("|") : "none"}`
+            );
 
             if (state.livenessVerified && !state.authInProgress) {
               state.authInProgress = true;
               updateCameraStatusUI({ faceText: "Matching..." });
               logStep("Matching started");
 
-              const frameDataUrl = captureFrameAsDataUrl(el.cameraVideo);
-              const matchPayload = await callIdentityMatch(frameDataUrl);
+              const matchPayload = await callIdentityMatchWithFallback(detectorOpts);
               const authResult = await reportFinalAuthResult(matchPayload, livenessScore);
 
               if (authResult.ok && matchPayload.matched) {
@@ -1153,6 +1924,7 @@ async function runCameraLivenessAndMatch() {
       state.frameLoopHandle = requestAnimationFrame(tick);
     };
 
+    void backgroundInitPromise;
     state.frameLoopHandle = requestAnimationFrame(tick);
   });
 }
@@ -1170,6 +1942,7 @@ async function startSession(aadhaar) {
 
   state.sessionId = payload.session_id;
   state.aadhaar = aadhaar;
+  state.captchaVerified = false;
   generateCaptcha(6, String(payload.captcha || "").toUpperCase());
   state.serverPubPem = payload.server_public_key;
   state.signingPubPem = payload.signing_public_key || "";
@@ -1181,7 +1954,7 @@ async function startSession(aadhaar) {
   drawCaptcha(state.captchaText);
   el.captchaAnswer.value = "";
   setStatus("CAPTCHA generated. Enter CAPTCHA and click Face Authentication.", "info", false);
-  logStep("Session created");
+  logStep(`Session created id=${String(state.sessionId).slice(0, 8)}... aadhaar=${aadhaar}`);
 }
 
 async function refreshCaptcha() {
@@ -1202,6 +1975,7 @@ async function refreshCaptcha() {
     throw new Error(payload.error || "Failed to refresh CAPTCHA.");
   }
   generateCaptcha(6, String(payload.captcha || "").toUpperCase());
+  state.captchaVerified = false;
   el.captchaQuestion.textContent = "Enter CAPTCHA";
   drawCaptcha(state.captchaText);
   el.captchaAnswer.value = "";
@@ -1227,11 +2001,16 @@ async function validateCaptcha(answer) {
     await refreshCaptcha();
     throw new Error(payload.error || "Invalid CAPTCHA");
   }
+  state.captchaVerified = true;
   logStep("CAPTCHA passed");
   return true;
 }
 
 async function fetchKeyPacket() {
+  if (!state.sessionId) {
+    throw new Error("Session missing. Start again from Aadhaar.");
+  }
+  logStep(`Requesting key packet for session=${String(state.sessionId).slice(0, 8)}...`);
   state.ecdhKeys = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const clientPublicPem = await exportPublicPem(state.ecdhKeys.publicKey);
   const { res, payload } = await fetchJson("/api/get-key", {
@@ -1245,6 +2024,7 @@ async function fetchKeyPacket() {
   state.sessionKey = await deriveSessionKey(state.ecdhKeys.privateKey, state.serverPubPem, state.hkdfSaltB64);
   const plain = await decryptGcm(payload.packet.ciphertext, payload.packet.iv, state.sessionKey);
   const keyPacket = JSON.parse(new TextDecoder().decode(plain));
+  state.keyExpirySeconds = Number(keyPacket.expires_in_seconds || 30);
   return { keyPacket, payload };
 }
 
@@ -1258,32 +2038,37 @@ async function openDecryptionKeyPopup() {
   el.passkeyInput.disabled = false;
   el.passkeyBtn.disabled = false;
   state.attemptsLeft = 3;
-  startKeyTimer();
+  startKeyTimer(state.keyExpirySeconds);
   openPopup(el.passkeyPanel);
   setTimeout(() => el.passkeyInput.focus(), 40);
-  setStatus("Key received. Confirm within 30 seconds.", "success", false);
+  setStatus(`Key received. Confirm within ${state.keyExpirySeconds} seconds.`, "success", false);
 }
 
 async function confirmKey() {
   if (state.blocked) return;
   if (state.countdown <= 0) {
-    throw new Error("Key expired. Restart session.");
+    throw new Error("Key expired. Click Face Authentication to request a new key.");
   }
   const enteredKey = el.passkeyInput.value.trim();
   if (!enteredKey) {
     throw new Error("Enter decryption key.");
   }
 
-  const { res, payload } = await fetchJson("/verify-key", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: state.sessionId, passkey: enteredKey }),
-  });
+  const { res, payload } = await verifyPasskeyWithFallback(enteredKey);
 
   if (!res.ok || !payload.ok) {
     if (typeof payload.remaining_attempts === "number") {
       state.attemptsLeft = payload.remaining_attempts;
       updateAttemptTimerText();
+    }
+    if (payload.code === "passkey_expired") {
+      stopKeyTimer();
+      closePopup(el.passkeyPanel);
+      state.expectedPasskey = "";
+      state.sessionKey = null;
+      setStatus("Key expired. Requesting a new key...", "loading", true);
+      await openDecryptionKeyPopup();
+      return;
     }
     if (payload.locked || state.attemptsLeft <= 0) {
       blockUserAsBot("3 incorrect attempts. User marked as BOT and blocked.");
@@ -1298,7 +2083,9 @@ async function confirmKey() {
 
   setStatus("Key verified. Loading secure model...", "loading", true);
   await loadSecureModelOnce();
-  setStatus("Secure model loaded. Starting camera...", "loading", true);
+  setStatus("Secure model loaded. Review instructions and start verification.", "success", false);
+  await showInstructionScreen();
+  setStatus("Starting camera...", "loading", true);
 
   const authResult = await runCameraLivenessAndMatch();
   if (authResult.success) {
@@ -1314,6 +2101,35 @@ async function confirmKey() {
   }
 }
 
+async function verifyPasskeyWithFallback(enteredKey) {
+  const endpoints = ["/api/passkey/verify", "/api/passkey/validate", "/verify-key"];
+  let lastError = null;
+
+  for (const endpoint of endpoints) {
+    try {
+      const { res, payload } = await fetchJson(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: state.sessionId, passkey: enteredKey }),
+      });
+
+      // Some older backend instances may not have this route.
+      if (res.status === 404) {
+        lastError = new Error(`Passkey endpoint not found: ${endpoint}`);
+        continue;
+      }
+
+      logStep(`Passkey verification endpoint used: ${endpoint}`);
+      return { res, payload };
+    } catch (error) {
+      lastError = error;
+      logStep(`Passkey endpoint failed: ${endpoint} -> ${error.message}`);
+    }
+  }
+
+  throw lastError || new Error("Unable to verify key with available endpoints.");
+}
+
 async function startFullFlow() {
   if (state.blocked) {
     throw new Error("User is blocked.");
@@ -1325,6 +2141,12 @@ async function startFullFlow() {
 
   if (!state.sessionId || state.aadhaar !== aadhaar) {
     await startSession(aadhaar);
+    return;
+  }
+
+  if (state.captchaVerified) {
+    logStep(`Reusing active session=${String(state.sessionId).slice(0, 8)}... for key step`);
+    await openDecryptionKeyPopup();
     return;
   }
 
