@@ -5,6 +5,7 @@ import pickle
 import secrets
 import socket
 import time
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import utils as ec_utils
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from flask import Flask, g, jsonify, render_template, request, send_from_directory
+from werkzeug.exceptions import HTTPException
 from flask_cors import CORS
 
 from encryption import (
@@ -21,6 +23,7 @@ from encryption import (
     generate_model_blob,
     wrap_model_content_key,
 )
+from session_store import InMemorySessionStore
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -28,7 +31,8 @@ MODELS_DIR = BASE_DIR / "models"
 DATASET_DIR = BASE_DIR / "dataset"
 ENCODINGS_PATH = BASE_DIR / "encodings.pkl"
 
-SESSION_TTL_SECONDS = 15 * 60
+SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", "1800"))
+PASSKEY_TTL_SECONDS = int(os.environ.get("PASSKEY_TTL_SECONDS", "90"))
 MAX_PASSKEY_ATTEMPTS = 3
 MODEL_MIN_SIZE_BYTES = 5_000_000
 AADHAAR_USER_MAP = {
@@ -38,11 +42,13 @@ AADHAAR_USER_MAP = {
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(32))
 app.config["DEMO_MODE"] = os.environ.get("DEMO_MODE", "1") == "1"
+app.config["PRODUCTION_MODE"] = os.environ.get("PRODUCTION_MODE", "0") == "1"
 CORS(app)
 
-SESSIONS = {}
+SESSION_STORE = InMemorySessionStore()
 MODEL_CACHE = {}
 ENCODINGS_CACHE = {}
+RATE_LIMIT_STATE = {}
 
 try:
     import cv2
@@ -53,6 +59,15 @@ try:
     import face_recognition
 except ImportError:  # pragma: no cover - runtime dependency
     face_recognition = None
+
+
+def missing_face_verification_dependencies() -> list[str]:
+    missing = []
+    if cv2 is None:
+        missing.append("opencv-python")
+    if face_recognition is None:
+        missing.append("face_recognition")
+    return missing
 
 
 SIGNING_PRIVATE_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -68,18 +83,44 @@ SIGNING_PUBLIC_KEY_PEM = (
 
 @app.before_request
 def log_request():
-    print(f"[request] {request.method} {request.path}")
+    g.request_id = request.headers.get("X-Request-ID") or secrets.token_hex(12)
+    remote = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown")
+    payload = request.get_json(silent=True) if request.method in {"POST", "PUT", "PATCH"} else None
+    session_id = (
+        request.args.get("session_id")
+        or request.form.get("session_id")
+        or (payload or {}).get("session_id")
+        or ""
+    )
+    g.session_id = str(session_id).strip()
+    if not app.config["PRODUCTION_MODE"]:
+        sid_hint = f" session={g.session_id[:8]}..." if g.session_id else ""
+        print(f"[request] id={g.request_id} ip={remote}{sid_hint} {request.method} {request.path}")
+
+
+@app.after_request
+def add_security_headers(response):
+    request_id = getattr(g, "request_id", None)
+    if request_id:
+        response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(self), microphone=()"
+    return response
+
+
+def log_event(message: str) -> None:
+    if app.config["PRODUCTION_MODE"]:
+        return
+    request_id = getattr(g, "request_id", "-")
+    print(f"[log] id={request_id} {message}")
 
 
 def cleanup_sessions() -> None:
-    now = time.time()
-    expired_ids = [
-        session_id
-        for session_id, session in SESSIONS.items()
-        if now - session["created_at"] > SESSION_TTL_SECONDS
-    ]
-    for session_id in expired_ids:
-        del SESSIONS[session_id]
+    removed = SESSION_STORE.cleanup_expired(SESSION_TTL_SECONDS, created_at_key="last_activity")
+    if removed:
+        log_event(f"session_cleanup removed={removed} ttl_seconds={SESSION_TTL_SECONDS}")
 
 
 def create_captcha() -> tuple[str, str]:
@@ -106,14 +147,61 @@ def export_public_key_pem(private_key) -> str:
 
 def get_session(session_id: str):
     cleanup_sessions()
-    return SESSIONS.get(session_id)
+    if not session_id:
+        return None
+    session = SESSION_STORE.get(str(session_id))
+    if not session:
+        log_event(f"session_lookup miss session={str(session_id)[:8]}...")
+        return None
+    session["last_activity"] = time.time()
+    log_event(f"session_touch session={str(session_id)[:8]}...")
+    return session
+
+
+def check_rate_limit(bucket: str, limit: int, window_seconds: int) -> tuple[bool, int]:
+    now = time.time()
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
+    key = f"{bucket}:{ip}"
+    history = RATE_LIMIT_STATE.get(key, [])
+    history = [timestamp for timestamp in history if now - timestamp < window_seconds]
+    if len(history) >= limit:
+        retry_after = max(1, int(window_seconds - (now - history[0])))
+        RATE_LIMIT_STATE[key] = history
+        return False, retry_after
+    history.append(now)
+    RATE_LIMIT_STATE[key] = history
+    return True, 0
+
+
+def rate_limit(bucket: str, limit: int, window_seconds: int):
+    def decorator(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            allowed, retry_after = check_rate_limit(bucket, limit=limit, window_seconds=window_seconds)
+            if not allowed:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "error": "Too many requests. Retry shortly.",
+                            "retry_after_seconds": retry_after,
+                        }
+                    ),
+                    429,
+                )
+            return func(*args, **kwargs)
+
+        return wrapped
+
+    return decorator
 
 
 def load_encodings_cache() -> tuple[bool, str]:
     global ENCODINGS_CACHE
 
-    if face_recognition is None or cv2 is None:
-        return False, "Face verification dependencies are missing (face_recognition/cv2)."
+    missing = missing_face_verification_dependencies()
+    if missing:
+        return False, f"Face verification dependencies are missing ({', '.join(missing)})."
     if not ENCODINGS_PATH.exists():
         return False, f"Encodings file not found: {ENCODINGS_PATH}"
 
@@ -194,7 +282,7 @@ def require_verified_session(session_id: str):
 
 @app.get("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", production_mode=app.config["PRODUCTION_MODE"])
 
 
 @app.get("/dashboard")
@@ -219,12 +307,31 @@ def health():
     return jsonify({"ok": True, "service": "uidai-browser-face-auth-v2"})
 
 
+@app.get("/api/runtime/status")
+@app.get("/api/runtime-status")
+@app.get("/runtime-status")
+def runtime_status():
+    missing = missing_face_verification_dependencies()
+    return jsonify(
+        {
+            "status": "ok",
+            "ok": True,
+            "runtime": "tfjs",
+            "model_loaded": True,
+            "face_api_models_base": "/models",
+            "face_verification_ready": len(missing) == 0,
+            "missing_dependencies": missing,
+        }
+    )
+
+
 @app.get("/models/<path:filename>")
 def serve_models(filename: str):
     return send_from_directory(MODELS_DIR, filename)
 
 
 @app.post("/api/session/start")
+@rate_limit("session_start", limit=25, window_seconds=60)
 def start_session():
     payload = request.get_json(force=True)
     aadhaar = str(payload.get("aadhaar", "")).strip()
@@ -235,11 +342,12 @@ def start_session():
     server_ecdh_key = ec.generate_private_key(ec.SECP256R1())
     session_id = secrets.token_urlsafe(24)
 
-    SESSIONS[session_id] = {
+    session_payload = {
         "id": session_id,
         "aadhaar": aadhaar,
         "username": resolve_username(aadhaar),
         "created_at": time.time(),
+        "last_activity": time.time(),
         "captcha_answer": captcha_answer,
         "captcha_verified": False,
         "server_ecdh_key": server_ecdh_key,
@@ -251,21 +359,27 @@ def start_session():
         "passkey_verified": False,
         "blocked": False,
     }
+    SESSION_STORE.set(session_id, session_payload)
+    log_event(f"session_created aadhaar={aadhaar} session={session_id[:8]}...")
 
     return jsonify(
         {
             "ok": True,
             "session_id": session_id,
             "captcha": captcha_question,
-            "username": SESSIONS[session_id]["username"],
+            "username": session_payload["username"],
             "server_public_key": export_public_key_pem(server_ecdh_key),
-            "hkdf_salt": base64.b64encode(SESSIONS[session_id]["hkdf_salt"]).decode("utf-8"),
+            "hkdf_salt": base64.b64encode(session_payload["hkdf_salt"]).decode("utf-8"),
             "signing_public_key": MODEL_CACHE["public_signing_key_pem"],
             "model": {
                 "model_id": MODEL_CACHE["manifest"]["model_id"],
                 "version": MODEL_CACHE["manifest"]["version"],
                 "hash": MODEL_CACHE["model_hash_hex"],
                 "size_bytes": MODEL_CACHE["model_size_bytes"],
+            },
+            "timeouts": {
+                "session_ttl_seconds": SESSION_TTL_SECONDS,
+                "passkey_ttl_seconds": PASSKEY_TTL_SECONDS,
             },
         }
     )
@@ -309,6 +423,7 @@ def refresh_captcha():
 @app.post("/api/get-passkey")
 @app.post("/api/get-key")
 @app.post("/get-passkey")
+@rate_limit("passkey_issue", limit=20, window_seconds=60)
 def get_passkey():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
@@ -334,14 +449,18 @@ def get_passkey():
     session["passkey"] = passkey
     session["passkey_issued_at"] = time.time()
     session["passkey_attempts"] = 0
+    session["passkey_verified"] = False
 
     secure_packet = encrypt_json_for_transport(
         {
             "passkey": passkey,
-            "expires_in_seconds": 30,
+            "expires_in_seconds": PASSKEY_TTL_SECONDS,
             "delivery": "ecdh-aesgcm",
         },
         shared_key,
+    )
+    log_event(
+        f"passkey_issued session={session['id'][:8]}... expires_in={PASSKEY_TTL_SECONDS}s attempts=0"
     )
 
     response = {"ok": True, "packet": secure_packet}
@@ -351,7 +470,9 @@ def get_passkey():
 
 
 @app.post("/api/passkey/validate")
+@app.post("/api/passkey/verify")
 @app.post("/verify-key")
+@rate_limit("passkey_validate", limit=30, window_seconds=60)
 def validate_passkey():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
@@ -359,9 +480,23 @@ def validate_passkey():
         return jsonify({"ok": False, "error": "Passkey channel not initialized."}), 403
     if session.get("blocked"):
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity.", "locked": True}), 403
-    if time.time() - float(session.get("passkey_issued_at", 0)) > 30:
-        session["blocked"] = True
-        return jsonify({"ok": False, "error": "Decryption key expired. Session blocked.", "locked": True}), 403
+    if time.time() - float(session.get("passkey_issued_at", 0)) > PASSKEY_TTL_SECONDS:
+        session["passkey"] = None
+        session["passkey_verified"] = False
+        log_event(
+            f"passkey_expired session={session['id'][:8]}... ttl={PASSKEY_TTL_SECONDS}s"
+        )
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Decryption key expired. Request a new key.",
+                    "code": "passkey_expired",
+                    "locked": False,
+                }
+            ),
+            403,
+        )
 
     session["passkey_attempts"] += 1
     submitted = str(payload.get("passkey", "")).strip()
@@ -369,12 +504,52 @@ def validate_passkey():
         remaining = max(0, MAX_PASSKEY_ATTEMPTS - session["passkey_attempts"])
         if remaining == 0:
             session["blocked"] = True
+            log_event(f"passkey_blocked session={session['id'][:8]}... attempts_exhausted")
             return jsonify({"ok": False, "error": "Maximum passkey attempts exceeded. User flagged as BOT.", "locked": True}), 403
+        log_event(
+            f"passkey_invalid session={session['id'][:8]}... remaining={remaining}"
+        )
         return jsonify({"ok": False, "error": "Incorrect passkey.", "remaining_attempts": remaining}), 403
 
     session["passkey_attempts"] = 0
     session["passkey_verified"] = True
+    log_event(f"passkey_verified session={session['id'][:8]}...")
     return jsonify({"ok": True, "remaining_attempts": MAX_PASSKEY_ATTEMPTS})
+
+
+@app.errorhandler(404)
+def handle_not_found(error):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": "API endpoint not found.", "path": request.path}), 404
+    return error
+
+
+@app.errorhandler(405)
+def handle_method_not_allowed(error):
+    if request.path.startswith("/api/"):
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Method not allowed for API endpoint.",
+                    "path": request.path,
+                    "method": request.method,
+                }
+            ),
+            405,
+        )
+    return error
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(error):
+    if isinstance(error, HTTPException):
+        return error
+    if request.path.startswith("/api/"):
+        if not app.config["PRODUCTION_MODE"]:
+            log_event(f"unhandled_exception path={request.path} error={error}")
+        return jsonify({"ok": False, "error": "Internal server error.", "path": request.path}), 500
+    raise error
 
 
 @app.get("/api/model/status")
@@ -391,6 +566,10 @@ def model_status():
             "hash": MODEL_CACHE["model_hash_hex"],
             "size_bytes": MODEL_CACHE["model_size_bytes"],
             "cipher_hash": MODEL_CACHE["cipher_hash_hex"],
+            "delivery": {
+                "binary_endpoint": "/api/model/secure.bin",
+                "json_endpoint": "/api/model/secure",
+            },
         }
     )
 
@@ -444,14 +623,35 @@ def secure_model_bundle():
         "signature_format": "raw-p1363",
         "wrap_iv": wrapped["iv"],
         "wrapped_key": wrapped["wrapped_key"],
-            "size_bytes": MODEL_CACHE["model_size_bytes"],
-            "cipher_hash": MODEL_CACHE["cipher_hash_hex"],
-        }
+        "size_bytes": MODEL_CACHE["model_size_bytes"],
+        "cipher_hash": MODEL_CACHE["cipher_hash_hex"],
+        "delivery_mode": "json-base64",
+    }
     if include_blob:
         payload["model_iv"] = MODEL_CACHE["encrypted_blob"]["iv"]
         payload["model_ciphertext"] = MODEL_CACHE["encrypted_blob"]["ciphertext"]
 
     return jsonify(payload)
+
+
+@app.get("/api/model/secure.bin")
+def secure_model_binary():
+    session, error_response = require_verified_session(request.args.get("session_id", ""))
+    if error_response:
+        return error_response
+
+    encrypted_blob = MODEL_CACHE["encrypted_blob"]
+    cipher_bytes = base64.b64decode(encrypted_blob["ciphertext"])
+    response = app.response_class(cipher_bytes, mimetype="application/octet-stream")
+    response.headers["Content-Disposition"] = 'inline; filename="model.secure.bin"'
+    response.headers["X-Model-ID"] = MODEL_CACHE["manifest"]["model_id"]
+    response.headers["X-Model-Version"] = MODEL_CACHE["manifest"]["version"]
+    response.headers["X-Model-Hash"] = MODEL_CACHE["model_hash_hex"]
+    response.headers["X-Model-Cipher-Hash"] = MODEL_CACHE["cipher_hash_hex"]
+    response.headers["X-Model-IV"] = encrypted_blob["iv"]
+    response.headers["X-Model-Size"] = str(MODEL_CACHE["model_size_bytes"])
+    log_event(f"secure_model_binary_served bytes={len(cipher_bytes)}")
+    return response
 
 
 @app.get("/api/aadhaar-images")
@@ -509,8 +709,19 @@ def identity_match():
     if error_response:
         return error_response
 
-    if face_recognition is None or cv2 is None:
-        return jsonify({"ok": False, "error": "Face verification dependencies are missing."}), 503
+    missing = missing_face_verification_dependencies()
+    if missing:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Face verification dependencies are missing.",
+                    "missing_dependencies": missing,
+                    "hint": "Install missing packages and restart backend.",
+                }
+            ),
+            503,
+        )
 
     aadhaar = str(payload.get("aadhaar", "")).strip()
     if aadhaar != session["aadhaar"]:
@@ -659,6 +870,7 @@ else:
 
 if __name__ == "__main__":
     runtime_port = choose_runtime_port()
+    debug_mode = os.environ.get("FLASK_DEBUG", "0") == "1" and not app.config["PRODUCTION_MODE"]
     print("Starting UIDAI browser-based secure face auth backend...")
     print(f"Backend on http://127.0.0.1:{runtime_port} and http://localhost:{runtime_port}")
-    app.run(host="0.0.0.0", port=runtime_port, debug=True)
+    app.run(host="0.0.0.0", port=runtime_port, debug=debug_mode)
