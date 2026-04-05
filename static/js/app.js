@@ -51,11 +51,13 @@ const state = {
   lastBlinkAt: 0,
   lastMovementAt: 0,
   lastEarLogAt: 0,
+  spoofRiskFrames: 0,
+  spoofSafeFrames: 0,
   movementDetected: false,
   stablePresenceDetected: false,
   stableSinceTs: 0,
   faceStableSinceTs: 0,
-  movementReferenceX: 0,
+  movementReferenceX: null,
   movementDirection: "none",
   directionalMoveFrames: 0,
   authInProgress: false,
@@ -117,6 +119,12 @@ const MOVEMENT_DEBOUNCE_MS = 700;
 const MAX_STABLE_MOTION = 0.02;
 const MAX_STABLE_AREA_DELTA = 0.05;
 const MAX_UNSTABLE_FRAMES = 10;
+const MIN_FACE_AREA_RATIO = 0.09;
+const MAX_FACE_CENTER_OFFSET_X = 0.22;
+const MAX_FACE_CENTER_OFFSET_Y = 0.26;
+const SPOOF_RISK_TRIGGER_FRAMES = 20;
+const SPOOF_RISK_HARD_FAIL_FRAMES = 90;
+const SPOOF_SAFE_CLEAR_FRAMES = 15;
 const MODEL_SEPARATOR = "\n__UIDAI_SECURE_MODEL_PAYLOAD__\n";
 const MODEL_CACHE_DB_NAME = "uidai-secure-model-cache-v2";
 const MODEL_CACHE_STORE_NAME = "encrypted_models";
@@ -533,7 +541,7 @@ function clearMissedLivenessFrames() {
   state.missedLandmarkFrames = 0;
 }
 
-function detectBlink(landmarks, confidence = 0) {
+function detectBlink(landmarks, confidence = 0, allowBlinkCount = true) {
   // Keep blink detection tolerant: ignore only very low-confidence/no-landmark frames.
   if (!landmarks || (Number.isFinite(confidence) && confidence < EAR_MIN_CONFIDENCE)) {
     markMissedLivenessFrame("low-confidence-or-missing-landmarks");
@@ -641,13 +649,29 @@ function detectBlink(landmarks, confidence = 0) {
     );
   }
 
+  if (!allowBlinkCount) {
+    state.eyeState = "open";
+    state.closedEyeFrames = 0;
+    return {
+      valid: true,
+      rawEAR,
+      smoothedEAR,
+      earDrop,
+      phase: state.eyeState,
+      blinkDetected: false,
+      thresholds: { close: closeThreshold, open: openThreshold, baseline },
+      reason: "blink_gated_by_spoof_filter",
+    };
+  }
+
   if (isClosedSignal) {
     state.closedEyeFrames += 1;
     state.eyeState = "closing";
   } else {
     if (
       isOpenSignal &&
-      state.closedEyeFrames >= 1 &&
+      state.closedEyeFrames >= 2 &&
+      earDrop > 0.015 &&
       now - state.lastBlinkAt > BLINK_COOLDOWN_MS
     ) {
       state.blinkCount += 1;
@@ -680,26 +704,45 @@ function detectBlink(landmarks, confidence = 0) {
 
 function detectHeadTurn(centerX, frameWidth) {
   if (!Number.isFinite(centerX) || !Number.isFinite(frameWidth) || frameWidth <= 0) {
-    return { moved: state.movementDetected, deltaX: 0, direction: state.movementDirection, reason: "invalid" };
+    return { moved: false, deltaX: 0, direction: "none", reason: "invalid" };
   }
 
   if (state.blinkCount < BLINK_TARGET) {
     state.movementDetected = false;
     state.movementDirection = "none";
     state.directionalMoveFrames = 0;
-    state.movementReferenceX = centerX;
+    state.movementReferenceX = null;
     return { moved: false, deltaX: 0, direction: "none", reason: "waiting_blink" };
   }
 
-  if (!state.movementReferenceX) {
-    state.movementReferenceX = centerX;
+  if (state.movementDetected) {
+    return {
+      moved: true,
+      deltaX: 0,
+      direction: state.movementDirection,
+      reason: "ok",
+    };
   }
 
-  const signedDelta = (centerX - state.movementReferenceX) / frameWidth;
-  const absDelta = Math.abs(signedDelta);
-  const direction = signedDelta > 0 ? "right" : "left";
+  const normalizedX = centerX / frameWidth;
+  if (state.movementReferenceX == null) {
+    state.movementReferenceX = normalizedX;
+    state.directionalMoveFrames = 0;
+    state.movementDirection = "none";
+    return {
+      moved: false,
+      deltaX: 0,
+      signedDelta: 0,
+      direction: "none",
+      reason: "calibrating",
+    };
+  }
 
-  if (absDelta >= HEAD_MOVEMENT_THRESHOLD) {
+  const delta = normalizedX - state.movementReferenceX;
+  const absDelta = Math.abs(delta);
+  const direction = delta > 0 ? "right" : "left";
+
+  if (absDelta > 0.06) {
     if (state.movementDirection === direction) {
       state.directionalMoveFrames += 1;
     } else {
@@ -707,24 +750,18 @@ function detectHeadTurn(centerX, frameWidth) {
       state.directionalMoveFrames = 1;
     }
 
-    if (
-      !state.movementDetected &&
-      state.directionalMoveFrames >= 2 &&
-      Date.now() - state.lastMovementAt >= MOVEMENT_DEBOUNCE_MS
-    ) {
+    if (state.directionalMoveFrames >= 3) {
       state.movementDetected = true;
       state.lastMovementAt = Date.now();
-      logStep(`Head movement detected direction=${direction} delta=${absDelta.toFixed(4)}`);
+      state.movementReferenceX = null;
+      logStep(`Head movement confirmed: ${direction}`);
     }
-  } else if (absDelta < HEAD_MOVEMENT_THRESHOLD * 0.5) {
-    state.movementDirection = "none";
-    state.directionalMoveFrames = 0;
   }
 
   return {
     moved: state.movementDetected,
     deltaX: absDelta,
-    signedDelta,
+    signedDelta: delta,
     direction: state.movementDirection,
     reason: state.movementDetected ? "ok" : "waiting_movement",
   };
@@ -1270,8 +1307,10 @@ function resetLivenessState() {
   state.lastBlinkAt = 0;
   state.lastMovementAt = 0;
   state.lastEarLogAt = 0;
+  state.spoofRiskFrames = 0;
+  state.spoofSafeFrames = 0;
   state.movementDetected = false;
-  state.movementReferenceX = 0;
+  state.movementReferenceX = null;
   state.movementDirection = "none";
   state.directionalMoveFrames = 0;
   state.stablePresenceDetected = false;
@@ -1759,6 +1798,15 @@ async function runCameraLivenessAndMatch() {
             const box = detection.detection.box;
             const center = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
             const area = box.width * box.height;
+            const frameWidth = Math.max(1, el.cameraOverlay.width || 640);
+            const frameHeight = Math.max(1, el.cameraOverlay.height || 480);
+            const faceAreaRatio = area / Math.max(1, frameWidth * frameHeight);
+            const centerOffsetX = Math.abs(center.x - frameWidth / 2) / frameWidth;
+            const centerOffsetY = Math.abs(center.y - frameHeight / 2) / frameHeight;
+            const framingGood =
+              faceAreaRatio >= MIN_FACE_AREA_RATIO &&
+              centerOffsetX <= MAX_FACE_CENTER_OFFSET_X &&
+              centerOffsetY <= MAX_FACE_CENTER_OFFSET_Y;
 
             let motion = 0;
             let areaDelta = 0;
@@ -1783,9 +1831,31 @@ async function runCameraLivenessAndMatch() {
               }
             }
 
-            if (state.unstableFaceFrames >= MAX_UNSTABLE_FRAMES) {
+            if (framingGood) {
+              state.spoofSafeFrames += 1;
+              if (state.spoofSafeFrames >= SPOOF_SAFE_CLEAR_FRAMES) {
+                state.spoofRiskFrames = Math.max(0, state.spoofRiskFrames - 1);
+              }
+            } else {
+              state.spoofSafeFrames = 0;
+              state.spoofRiskFrames = Math.min(
+                SPOOF_RISK_HARD_FAIL_FRAMES,
+                state.spoofRiskFrames + 1
+              );
+            }
+            const spoofRiskHigh = state.spoofRiskFrames >= SPOOF_RISK_TRIGGER_FRAMES;
+            if (spoofRiskHigh) {
+              state.eyeState = "open";
+              state.closedEyeFrames = 0;
+            }
+            if (state.spoofRiskFrames >= SPOOF_RISK_HARD_FAIL_FRAMES) {
               state.spoofDetected = true;
-              throw new Error("Spoof detected: unstable face box.");
+              throw new Error("Spoof detected: use your live face directly, not photo/screen.");
+            }
+
+            if (state.unstableFaceFrames >= MAX_UNSTABLE_FRAMES) {
+              state.unstableFaceFrames = MAX_UNSTABLE_FRAMES;
+              logStep("High face motion observed; continuing with blink/head-turn checks.");
             }
 
             const stableGateReady =
@@ -1793,6 +1863,13 @@ async function runCameraLivenessAndMatch() {
               (nowTs - state.faceStableSinceTs >= FACE_STABILITY_REQUIRED_MS) &&
               state.continuousFaceFrames >= 10;
             const runtimeReady = elapsed >= MIN_LIVENESS_RUNTIME_MS;
+            const blinkGateOpen =
+              runtimeReady &&
+              stableGateReady &&
+              confidence >= MIN_TRACKING_CONFIDENCE &&
+              framingGood &&
+              !spoofRiskHigh &&
+              !state.spoofDetected;
 
             let blinkInfo = {
               valid: false,
@@ -1803,16 +1880,22 @@ async function runCameraLivenessAndMatch() {
               reason: "no-landmarks",
             };
             if (detection.landmarks) {
-              blinkInfo = detectBlink(detection.landmarks, confidence);
+              blinkInfo = detectBlink(detection.landmarks, confidence, blinkGateOpen);
             } else {
               markMissedLivenessFrame("missing-landmarks");
             }
             const rawEAR = blinkInfo.rawEAR;
             const smoothEAR = blinkInfo.smoothedEAR;
 
-            const movementInfo = detectHeadTurn(center.x, Math.max(1, el.cameraOverlay.width || 640));
+            const movementInfo = detectHeadTurn(center.x, frameWidth);
             const blinkPassed = state.blinkCount >= BLINK_TARGET;
             const movementPassed = movementInfo.moved;
+            const movementOrTimePassed = movementPassed || elapsed >= 3000;
+            const spoofSafeForPass =
+              !spoofRiskHigh &&
+              framingGood &&
+              state.spoofSafeFrames >= 5 &&
+              !state.spoofDetected;
 
             const blinkScore = Math.min(1, state.blinkCount / BLINK_TARGET);
             const livenessFeatures = {
@@ -1829,7 +1912,12 @@ async function runCameraLivenessAndMatch() {
               stableGateReady &&
               confidence >= MIN_TRACKING_CONFIDENCE &&
               blinkPassed &&
-              !state.spoofDetected;
+              movementOrTimePassed &&
+              spoofSafeForPass;
+
+            if (state.livenessVerified) {
+              state.spoofDetected = false;
+            }
 
             let livenessText = "Initializing liveness...";
             if (state.livenessVerified) {
@@ -1846,8 +1934,14 @@ async function runCameraLivenessAndMatch() {
               } else {
                 livenessText = "Hold still";
               }
+            } else if (!framingGood) {
+              livenessText = "Bring your face closer and centered";
+            } else if (spoofRiskHigh) {
+              livenessText = "Live face required (no photo/screen)";
             } else if (!blinkPassed) {
               livenessText = "Please blink your eyes";
+            } else if (!movementPassed) {
+              livenessText = "Turn your head left or right";
             } else {
               livenessText = "Verifying...";
             }
@@ -1862,22 +1956,29 @@ async function runCameraLivenessAndMatch() {
             if (confidence < MIN_TRACKING_CONFIDENCE) failReasons.push("low_conf");
             if (!stableGateReady) failReasons.push("stability_gate");
             if (!runtimeReady) failReasons.push("runtime_gate");
+            if (!framingGood) failReasons.push("framing_bad");
+            if (spoofRiskHigh) failReasons.push("spoof_risk_high");
             if (!blinkPassed) failReasons.push("blink_missing");
+            if (blinkPassed && !movementOrTimePassed) failReasons.push("movement_missing");
             if (!blinkInfo.valid) failReasons.push(blinkInfo.reason || "ear_invalid");
 
             drawOverlay(
               detection.detection,
               state.livenessVerified
                 ? "Verifying..."
-                : blinkPassed && movementPassed
-                ? "Verifying..."
-                : blinkPassed
-                ? "Blink detected [OK]"
+                : spoofRiskHigh
+                ? "Live face only (no photo/screen)"
+                : !framingGood
+                ? "Bring face closer and centered"
+                : !blinkPassed
+                ? "Please blink your eyes"
+                : !movementPassed
+                ? "Turn your head left or right"
                 : `Face detected ${confidenceText}`
             );
 
             logStep(
-              `frame conf=${confidenceText} ear_raw=${Number.isFinite(rawEAR) ? rawEAR.toFixed(3) : "n/a"} ear_smooth=${Number.isFinite(smoothEAR) ? smoothEAR.toFixed(3) : "n/a"} ear_drop=${Number.isFinite(blinkInfo.earDrop) ? blinkInfo.earDrop.toFixed(3) : "n/a"} close_th=${blinkInfo.thresholds?.close?.toFixed ? blinkInfo.thresholds.close.toFixed(3) : "n/a"} open_th=${blinkInfo.thresholds?.open?.toFixed ? blinkInfo.thresholds.open.toFixed(3) : "n/a"} phase=${blinkInfo.phase} blink=${state.blinkCount} motion=${motion.toFixed(4)} move_x=${Number.isFinite(movementInfo.deltaX) ? movementInfo.deltaX.toFixed(4) : "n/a"} fail=${failReasons.length ? failReasons.join("|") : "none"}`
+              `frame conf=${confidenceText} ear_raw=${Number.isFinite(rawEAR) ? rawEAR.toFixed(3) : "n/a"} ear_smooth=${Number.isFinite(smoothEAR) ? smoothEAR.toFixed(3) : "n/a"} ear_drop=${Number.isFinite(blinkInfo.earDrop) ? blinkInfo.earDrop.toFixed(3) : "n/a"} close_th=${blinkInfo.thresholds?.close?.toFixed ? blinkInfo.thresholds.close.toFixed(3) : "n/a"} open_th=${blinkInfo.thresholds?.open?.toFixed ? blinkInfo.thresholds.open.toFixed(3) : "n/a"} phase=${blinkInfo.phase} blink=${state.blinkCount} motion=${motion.toFixed(4)} face_ratio=${faceAreaRatio.toFixed(3)} spoof_risk=${state.spoofRiskFrames} move_x=${Number.isFinite(movementInfo.deltaX) ? movementInfo.deltaX.toFixed(4) : "n/a"} fail=${failReasons.length ? failReasons.join("|") : "none"}`
             );
 
             if (state.livenessVerified && !state.authInProgress) {
