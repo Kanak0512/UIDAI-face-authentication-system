@@ -23,6 +23,7 @@ from encryption import (
     generate_model_blob,
     wrap_model_content_key,
 )
+from audit_store import SQLiteAuditStore
 from session_store import InMemorySessionStore
 
 
@@ -30,6 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 DATASET_DIR = BASE_DIR / "dataset"
 ENCODINGS_PATH = BASE_DIR / "encodings.pkl"
+AUDIT_DB_PATH = BASE_DIR / os.environ.get("AUDIT_DB_FILE", "auth_audit.db")
 
 SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", "1800"))
 PASSKEY_TTL_SECONDS = int(os.environ.get("PASSKEY_TTL_SECONDS", "90"))
@@ -49,6 +51,7 @@ SESSION_STORE = InMemorySessionStore()
 MODEL_CACHE = {}
 ENCODINGS_CACHE = {}
 RATE_LIMIT_STATE = {}
+AUDIT_STORE = SQLiteAuditStore(AUDIT_DB_PATH)
 
 try:
     import cv2
@@ -115,6 +118,31 @@ def log_event(message: str) -> None:
         return
     request_id = getattr(g, "request_id", "-")
     print(f"[log] id={request_id} {message}")
+
+
+def audit_event(
+    *,
+    stage: str,
+    status: str,
+    session: dict | None = None,
+    aadhaar: str = "",
+    details: dict | None = None,
+) -> None:
+    try:
+        session_id = str((session or {}).get("id", "")) if session else ""
+        resolved_aadhaar = str(aadhaar or (session or {}).get("aadhaar", ""))
+        request_id = getattr(g, "request_id", "")
+        AUDIT_STORE.log_event(
+            request_id=request_id,
+            session_id=session_id,
+            aadhaar=resolved_aadhaar,
+            stage=stage,
+            status=status,
+            details=details or {},
+        )
+    except Exception as exc:  # pragma: no cover - audit logging must not break auth flow
+        if not app.config["PRODUCTION_MODE"]:
+            log_event(f"audit_log_failed stage={stage} error={exc}")
 
 
 def cleanup_sessions() -> None:
@@ -307,6 +335,19 @@ def health():
     return jsonify({"ok": True, "service": "uidai-browser-face-auth-v2"})
 
 
+@app.get("/api/audit/recent")
+def audit_recent():
+    limit = request.args.get("limit", "25")
+    session_id = str(request.args.get("session_id", "")).strip() or None
+    try:
+        safe_limit = max(1, min(int(limit), 200))
+    except ValueError:
+        safe_limit = 25
+
+    events = AUDIT_STORE.fetch_recent(limit=safe_limit, session_id=session_id)
+    return jsonify({"ok": True, "count": len(events), "events": events})
+
+
 @app.get("/api/runtime/status")
 @app.get("/api/runtime-status")
 @app.get("/runtime-status")
@@ -336,6 +377,12 @@ def start_session():
     payload = request.get_json(force=True)
     aadhaar = str(payload.get("aadhaar", "")).strip()
     if not aadhaar.isdigit() or len(aadhaar) != 12:
+        audit_event(
+            stage="session_start",
+            status="invalid_aadhaar",
+            aadhaar=aadhaar,
+            details={"reason": "aadhaar_format"},
+        )
         return jsonify({"ok": False, "error": "Enter a valid 12-digit Aadhaar number."}), 400
 
     captcha_question, captcha_answer = create_captcha()
@@ -361,6 +408,12 @@ def start_session():
     }
     SESSION_STORE.set(session_id, session_payload)
     log_event(f"session_created aadhaar={aadhaar} session={session_id[:8]}...")
+    audit_event(
+        stage="session_start",
+        status="ok",
+        session=session_payload,
+        details={"captcha_length": len(captcha_answer)},
+    )
 
     return jsonify(
         {
@@ -390,18 +443,32 @@ def verify_captcha():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
     if not session:
+        audit_event(
+            stage="captcha_verify",
+            status="session_expired",
+            details={"reason": "session_missing"},
+        )
         return jsonify({"ok": False, "error": "Session expired. Restart authentication."}), 400
     if session.get("blocked"):
+        audit_event(stage="captcha_verify", status="blocked", session=session)
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
 
     answer = str(payload.get("answer", "")).strip().upper()
     if not answer:
+        audit_event(
+            stage="captcha_verify",
+            status="invalid_input",
+            session=session,
+            details={"reason": "empty_answer"},
+        )
         return jsonify({"ok": False, "error": "Invalid CAPTCHA answer."}), 400
 
     if answer != str(session["captcha_answer"]).upper():
+        audit_event(stage="captcha_verify", status="failed", session=session)
         return jsonify({"ok": False, "error": "CAPTCHA failed. Access denied."}), 403
 
     session["captcha_verified"] = True
+    audit_event(stage="captcha_verify", status="ok", session=session)
     return jsonify({"ok": True})
 
 
@@ -410,13 +477,20 @@ def refresh_captcha():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
     if not session:
+        audit_event(
+            stage="captcha_refresh",
+            status="session_expired",
+            details={"reason": "session_missing"},
+        )
         return jsonify({"ok": False, "error": "Session expired. Restart authentication."}), 400
     if session.get("blocked"):
+        audit_event(stage="captcha_refresh", status="blocked", session=session)
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
 
     captcha_question, captcha_answer = create_captcha()
     session["captcha_answer"] = captcha_answer
     session["captcha_verified"] = False
+    audit_event(stage="captcha_refresh", status="ok", session=session)
     return jsonify({"ok": True, "captcha": captcha_question})
 
 
@@ -428,14 +502,26 @@ def get_passkey():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
     if not session or not session.get("captcha_verified"):
+        audit_event(
+            stage="passkey_issue",
+            status="captcha_required",
+            details={"reason": "captcha_not_verified"},
+        )
         return jsonify({"ok": False, "error": "CAPTCHA verification required."}), 403
     if session.get("blocked"):
+        audit_event(stage="passkey_issue", status="blocked", session=session)
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
 
     client_public_key_pem = str(payload.get("client_public_key", "")).encode("utf-8")
     try:
         client_public_key = serialization.load_pem_public_key(client_public_key_pem)
     except ValueError:
+        audit_event(
+            stage="passkey_issue",
+            status="invalid_client_key",
+            session=session,
+            details={"reason": "pem_parse_failed"},
+        )
         return jsonify({"ok": False, "error": "Invalid client public key."}), 400
 
     shared_key = derive_session_key(
@@ -462,6 +548,12 @@ def get_passkey():
     log_event(
         f"passkey_issued session={session['id'][:8]}... expires_in={PASSKEY_TTL_SECONDS}s attempts=0"
     )
+    audit_event(
+        stage="passkey_issue",
+        status="ok",
+        session=session,
+        details={"expires_in_seconds": PASSKEY_TTL_SECONDS},
+    )
 
     response = {"ok": True, "packet": secure_packet}
     if app.config["DEMO_MODE"]:
@@ -477,8 +569,14 @@ def validate_passkey():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
     if not session or not session.get("shared_key"):
+        audit_event(
+            stage="passkey_verify",
+            status="channel_not_initialized",
+            details={"reason": "missing_shared_key"},
+        )
         return jsonify({"ok": False, "error": "Passkey channel not initialized."}), 403
     if session.get("blocked"):
+        audit_event(stage="passkey_verify", status="blocked", session=session)
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity.", "locked": True}), 403
     if time.time() - float(session.get("passkey_issued_at", 0)) > PASSKEY_TTL_SECONDS:
         session["passkey"] = None
@@ -486,6 +584,7 @@ def validate_passkey():
         log_event(
             f"passkey_expired session={session['id'][:8]}... ttl={PASSKEY_TTL_SECONDS}s"
         )
+        audit_event(stage="passkey_verify", status="expired", session=session)
         return (
             jsonify(
                 {
@@ -505,15 +604,23 @@ def validate_passkey():
         if remaining == 0:
             session["blocked"] = True
             log_event(f"passkey_blocked session={session['id'][:8]}... attempts_exhausted")
+            audit_event(stage="passkey_verify", status="blocked", session=session)
             return jsonify({"ok": False, "error": "Maximum passkey attempts exceeded. User flagged as BOT.", "locked": True}), 403
         log_event(
             f"passkey_invalid session={session['id'][:8]}... remaining={remaining}"
+        )
+        audit_event(
+            stage="passkey_verify",
+            status="invalid",
+            session=session,
+            details={"remaining_attempts": remaining},
         )
         return jsonify({"ok": False, "error": "Incorrect passkey.", "remaining_attempts": remaining}), 403
 
     session["passkey_attempts"] = 0
     session["passkey_verified"] = True
     log_event(f"passkey_verified session={session['id'][:8]}...")
+    audit_event(stage="passkey_verify", status="ok", session=session)
     return jsonify({"ok": True, "remaining_attempts": MAX_PASSKEY_ATTEMPTS})
 
 
@@ -801,10 +908,17 @@ def auth_result():
     payload = request.get_json(force=True)
     session = get_session(str(payload.get("session_id", "")))
     if not session:
+        audit_event(
+            stage="auth_result",
+            status="session_expired",
+            details={"reason": "session_missing"},
+        )
         return jsonify({"ok": False, "error": "Session expired. Restart authentication."}), 400
     if session.get("blocked"):
+        audit_event(stage="auth_result", status="blocked", session=session)
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
     if not session.get("passkey_verified"):
+        audit_event(stage="auth_result", status="passkey_required", session=session)
         return jsonify({"ok": False, "error": "Passkey validation required."}), 403
 
     matched = bool(payload.get("matched", False))
@@ -812,6 +926,12 @@ def auth_result():
     distance = float(payload.get("distance", 1))
 
     if not matched:
+        audit_event(
+            stage="auth_result",
+            status="failed",
+            session=session,
+            details={"distance": distance, "liveness_score": liveness_score},
+        )
         return jsonify(
             {
                 "ok": False,
@@ -827,6 +947,12 @@ def auth_result():
             }
         ), 401
 
+    audit_event(
+        stage="auth_result",
+        status="ok",
+        session=session,
+        details={"distance": distance, "liveness_score": liveness_score},
+    )
     return jsonify(
         {
             "ok": True,
@@ -859,6 +985,7 @@ def choose_runtime_port() -> int:
     return configured_port
 
 
+AUDIT_STORE.initialize()
 initialize_model_cache()
 encodings_ok, encodings_message = load_encodings_cache()
 if encodings_ok:
