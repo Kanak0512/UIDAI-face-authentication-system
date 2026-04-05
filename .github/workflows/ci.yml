@@ -48,7 +48,7 @@ jobs:
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: |
-          python -m pytest -q tests --cov=. --cov-report=term-missing --cov-report=xml
+          python -m pytest -q tests -p pytest_cov --cov=. --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage report
         if: always()
