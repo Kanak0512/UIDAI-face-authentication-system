@@ -53,6 +53,9 @@ const state = {
   lastEarLogAt: 0,
   spoofRiskFrames: 0,
   spoofSafeFrames: 0,
+  highMotionFrames: 0,
+  currentMotion: 0,
+  currentAreaDelta: 0,
   movementDetected: false,
   stablePresenceDetected: false,
   stableSinceTs: 0,
@@ -102,8 +105,15 @@ const BLINK_TARGET = 3;
 const LIVENESS_TIMEOUT_MS = 45000;
 const EAR_SMOOTHING_WINDOW = 3;
 const BLINK_COOLDOWN_MS = 600;
+const BLINK_MIN_CLOSED_FRAMES = 1;
+const MIN_VALID_EAR_RANGE = 0.01;
+const MIN_BLINK_EAR_DROP = 0.012;
+const BLINK_MAX_MOTION_FOR_COUNT = 0.03;
+const BLINK_MAX_AREA_DELTA_FOR_COUNT = 0.09;
+const MAX_EYE_EAR_DIFF = 0.11;
+const POSE_SKEW_MOTION_MIN = 0.015;
 const MIN_TRACKING_CONFIDENCE = 0.4;
-const EAR_MIN_CONFIDENCE = 0.2;
+const EAR_MIN_CONFIDENCE = 0.12;
 const MAX_MISSED_FRAMES_BEFORE_RESET = 5;
 const EAR_BASELINE_ALPHA = 0.05;
 const EAR_CLOSE_RATIO = 0.78;
@@ -122,9 +132,12 @@ const MAX_UNSTABLE_FRAMES = 10;
 const MIN_FACE_AREA_RATIO = 0.09;
 const MAX_FACE_CENTER_OFFSET_X = 0.22;
 const MAX_FACE_CENTER_OFFSET_Y = 0.26;
-const SPOOF_RISK_TRIGGER_FRAMES = 20;
-const SPOOF_RISK_HARD_FAIL_FRAMES = 90;
+const SPOOF_RISK_TRIGGER_FRAMES = 12;
+const SPOOF_RISK_HARD_FAIL_FRAMES = 18;
 const SPOOF_SAFE_CLEAR_FRAMES = 15;
+const SPOOF_MOTION_THRESHOLD = 0.035;
+const SPOOF_AREA_DELTA_THRESHOLD = 0.08;
+const SPOOF_MOTION_TRIGGER_FRAMES = 4;
 const MODEL_SEPARATOR = "\n__UIDAI_SECURE_MODEL_PAYLOAD__\n";
 const MODEL_CACHE_DB_NAME = "uidai-secure-model-cache-v2";
 const MODEL_CACHE_STORE_NAME = "encrypted_models";
@@ -244,8 +257,8 @@ function ensureInstructionPanel() {
       <div style="background:#f7fbff;border:1px solid #dbe7f6;border-radius:12px;padding:14px;">
         <div style="font-weight:700;margin-bottom:8px;">Action Guidance</div>
         <ul style="margin:0;padding-left:18px;line-height:1.6;">
-          <li>Blink your eyes</li>
-          <li>Turn your head left/right</li>
+          <li>Blink your eyes 3 times</li>
+          <li>Keep your face stable in frame</li>
         </ul>
       </div>
     </div>
@@ -542,6 +555,18 @@ function clearMissedLivenessFrames() {
 }
 
 function detectBlink(landmarks, confidence = 0) {
+  // Stop counting extra blinks after target is reached.
+  if (state.blinkCount >= BLINK_TARGET) {
+    return {
+      valid: true,
+      rawEAR: state.lastRawEAR || 0,
+      smoothedEAR: state.lastSmoothEAR || 0,
+      phase: state.eyeState,
+      blinkDetected: false,
+      reason: "target_reached",
+    };
+  }
+
   // Keep blink detection tolerant: ignore only very low-confidence/no-landmark frames.
   if (!landmarks || (Number.isFinite(confidence) && confidence < EAR_MIN_CONFIDENCE)) {
     markMissedLivenessFrame("low-confidence-or-missing-landmarks");
@@ -560,6 +585,8 @@ function detectBlink(landmarks, confidence = 0) {
   const leftEAR = getEAR(leftEye);
   const rightEAR = getEAR(rightEye);
   const rawEAR = (leftEAR + rightEAR) / 2;
+  const eyeEarDiff = Math.abs(leftEAR - rightEAR);
+  const poseSkewed = eyeEarDiff > MAX_EYE_EAR_DIFF && state.currentMotion >= POSE_SKEW_MOTION_MIN;
 
   if (!Number.isFinite(rawEAR) || rawEAR <= 0.05 || rawEAR >= 0.6) {
     markMissedLivenessFrame("invalid-ear");
@@ -615,47 +642,61 @@ function detectBlink(landmarks, confidence = 0) {
   }
 
   const range = state.earMax - state.earMin;
-
-  if (range < 0.02) {
-    if (DEBUG_FLOW_LOGS && now - state.lastEarLogAt > 1000) {
-      state.lastEarLogAt = now;
-      logStep(
-        `blink-calibrating raw=${rawEAR.toFixed(3)} smooth=${smoothedEAR.toFixed(3)} range=${range.toFixed(3)} state=${state.eyeState}`
-      );
-    }
-    return {
-      valid: true,
-      rawEAR,
-      smoothedEAR,
-      phase: state.eyeState,
-      blinkDetected: false,
-      thresholds: { close: 0, open: 0, baseline: state.openEarBaseline, range },
-      reason: "calibrating",
-    };
+  if (!Number.isFinite(state.openEarBaseline) || state.openEarBaseline <= 0) {
+    state.openEarBaseline = rawEAR;
+  } else if (state.eyeState === "open" && rawEAR > state.openEarBaseline * 0.72) {
+    state.openEarBaseline =
+      state.openEarBaseline * (1 - EAR_BASELINE_ALPHA) + rawEAR * EAR_BASELINE_ALPHA;
   }
 
-  const closeThreshold = state.earMin + range * 0.35;
-  const openThreshold = state.earMin + range * 0.65;
+  const baselineCloseThreshold = Math.max(0.14, state.openEarBaseline * 0.86);
+  const baselineOpenThreshold = Math.max(baselineCloseThreshold + 0.012, state.openEarBaseline * 0.95);
+  let closeThreshold = baselineCloseThreshold;
+  let openThreshold = baselineOpenThreshold;
+  let thresholdMode = "baseline";
+
+  if (range >= MIN_VALID_EAR_RANGE) {
+    const rangeCloseThreshold = state.earMin + range * 0.35;
+    const rangeOpenThreshold = state.earMin + range * 0.65;
+    closeThreshold = Math.max(baselineCloseThreshold, rangeCloseThreshold);
+    openThreshold = Math.min(baselineOpenThreshold, rangeOpenThreshold);
+    if (openThreshold <= closeThreshold + 0.01) {
+      openThreshold = closeThreshold + 0.01;
+    }
+    thresholdMode = "hybrid";
+  }
+
   const isClosedSignal = rawEAR < closeThreshold;
   const isOpenSignal = rawEAR > openThreshold;
-  const baseline = state.earMin + range * 0.65;
-  const earDrop = state.earMax - rawEAR;
+  const baseline = state.openEarBaseline;
+  const earDrop = Math.max(state.earMax, state.openEarBaseline) - rawEAR;
   let blinkDetected = false;
 
   if (DEBUG_FLOW_LOGS && now - state.lastEarLogAt > 1000) {
     state.lastEarLogAt = now;
     logStep(
-      `blink-debug raw=${rawEAR.toFixed(3)} smooth=${smoothedEAR.toFixed(3)} min=${state.earMin.toFixed(3)} max=${state.earMax.toFixed(3)} close_th=${closeThreshold.toFixed(3)} open_th=${openThreshold.toFixed(3)} state=${state.eyeState} closed=${isClosedSignal} open=${isOpenSignal}`
+      `blink-debug mode=${thresholdMode} raw=${rawEAR.toFixed(3)} smooth=${smoothedEAR.toFixed(3)} base=${state.openEarBaseline.toFixed(3)} min=${state.earMin.toFixed(3)} max=${state.earMax.toFixed(3)} close_th=${closeThreshold.toFixed(3)} open_th=${openThreshold.toFixed(3)} eye_diff=${eyeEarDiff.toFixed(3)} state=${state.eyeState} closed=${isClosedSignal} open=${isOpenSignal}`
     );
   }
 
-  if (isClosedSignal) {
+  if (poseSkewed) {
+    // During strong yaw (left/right turn), EAR of one eye distorts heavily.
+    // Do not treat this as blink activity.
+    state.closedEyeFrames = 0;
+    state.eyeState = "open";
+  } else if (isClosedSignal) {
     state.closedEyeFrames += 1;
     state.eyeState = "closing";
-  } else {
+  } else if (isOpenSignal) {
+    const motionStableForBlink =
+      state.currentMotion <= BLINK_MAX_MOTION_FOR_COUNT &&
+      state.currentAreaDelta <= BLINK_MAX_AREA_DELTA_FOR_COUNT;
+    const strongBlink =
+      state.closedEyeFrames >= BLINK_MIN_CLOSED_FRAMES &&
+      earDrop >= MIN_BLINK_EAR_DROP &&
+      motionStableForBlink;
     if (
-      isOpenSignal &&
-      state.closedEyeFrames >= 1 &&
+      strongBlink &&
       now - state.lastBlinkAt > BLINK_COOLDOWN_MS
     ) {
       state.blinkCount += 1;
@@ -663,11 +704,16 @@ function detectBlink(landmarks, confidence = 0) {
       state.eyeState = "open";
       blinkDetected = true;
       updateBlinkUI(state.blinkCount);
-      logStep(`Blink detected: count=${state.blinkCount}`);
+      logStep(
+        `Blink detected: count=${state.blinkCount} drop=${earDrop.toFixed(3)} closed_frames=${state.closedEyeFrames} motion=${state.currentMotion.toFixed(4)} area_delta=${state.currentAreaDelta.toFixed(4)}`
+      );
     } else if (isOpenSignal) {
       state.eyeState = "open";
     }
     state.closedEyeFrames = 0;
+  } else if (state.eyeState === "closing") {
+    // Mid-zone frame (between close/open thresholds): keep closing state to avoid one-frame noise resets.
+    state.closedEyeFrames = Math.max(1, state.closedEyeFrames);
   }
 
   if (DEBUG_FLOW_LOGS && prevState !== state.eyeState) {
@@ -1293,6 +1339,9 @@ function resetLivenessState() {
   state.lastEarLogAt = 0;
   state.spoofRiskFrames = 0;
   state.spoofSafeFrames = 0;
+  state.highMotionFrames = 0;
+  state.currentMotion = 0;
+  state.currentAreaDelta = 0;
   state.movementDetected = false;
   state.movementReferenceX = null;
   state.movementDirection = "none";
@@ -1799,6 +1848,8 @@ async function runCameraLivenessAndMatch() {
               motion = euclideanDistance(center, state.lastFaceCenter) / diag;
               areaDelta = Math.abs(area - state.lastFaceArea) / Math.max(1, state.lastFaceArea || area);
             }
+            state.currentMotion = motion;
+            state.currentAreaDelta = areaDelta;
 
             state.continuousFaceFrames += 1;
             const stableFrame = motion <= MAX_STABLE_MOTION && areaDelta <= MAX_STABLE_AREA_DELTA;
@@ -1815,19 +1866,24 @@ async function runCameraLivenessAndMatch() {
               }
             }
 
-            // Keep soft spoof telemetry only; do not block normal real-user flow.
+            // Framing-based spoof telemetry.
             if (framingGood) {
               state.spoofSafeFrames = Math.min(SPOOF_SAFE_CLEAR_FRAMES, state.spoofSafeFrames + 1);
               state.spoofRiskFrames = Math.max(0, state.spoofRiskFrames - 1);
             } else {
               state.spoofSafeFrames = Math.max(0, state.spoofSafeFrames - 1);
-              state.spoofRiskFrames = Math.min(SPOOF_RISK_TRIGGER_FRAMES, state.spoofRiskFrames + 1);
+              state.spoofRiskFrames = Math.min(SPOOF_RISK_HARD_FAIL_FRAMES, state.spoofRiskFrames + 1);
             }
-            const spoofRiskHigh = false;
+            let spoofRiskHigh = state.spoofRiskFrames >= SPOOF_RISK_TRIGGER_FRAMES;
 
             if (state.unstableFaceFrames >= MAX_UNSTABLE_FRAMES) {
               state.unstableFaceFrames = MAX_UNSTABLE_FRAMES;
-              logStep("High face motion observed; continuing with blink/head-turn checks.");
+              // Strong unstable motion should raise spoof risk.
+              state.spoofRiskFrames = Math.min(SPOOF_RISK_HARD_FAIL_FRAMES, state.spoofRiskFrames + 2);
+              state.highMotionFrames = Math.min(SPOOF_RISK_HARD_FAIL_FRAMES, state.highMotionFrames + 1);
+              logStep(
+                `High face motion observed; spoof risk increased (risk=${state.spoofRiskFrames}, high_motion=${state.highMotionFrames})`
+              );
             }
 
             const stableGateReady =
@@ -1854,8 +1910,36 @@ async function runCameraLivenessAndMatch() {
 
             const movementInfo = detectHeadTurn(center.x, frameWidth);
             const blinkPassed = state.blinkCount >= BLINK_TARGET;
-            const movementPassed = movementInfo.moved;
-            const movementOrTimePassed = movementPassed || elapsed >= 3000;
+            const extremeMotionFrame =
+              motion >= SPOOF_MOTION_THRESHOLD || areaDelta >= SPOOF_AREA_DELTA_THRESHOLD;
+
+            if (extremeMotionFrame) {
+              state.highMotionFrames = Math.min(SPOOF_RISK_HARD_FAIL_FRAMES, state.highMotionFrames + 1);
+            } else {
+              state.highMotionFrames = Math.max(0, state.highMotionFrames - 1);
+            }
+
+            if (state.highMotionFrames >= SPOOF_MOTION_TRIGGER_FRAMES) {
+              state.spoofRiskFrames = Math.min(SPOOF_RISK_HARD_FAIL_FRAMES, state.spoofRiskFrames + 1);
+            }
+
+            spoofRiskHigh =
+              state.spoofRiskFrames >= SPOOF_RISK_TRIGGER_FRAMES ||
+              state.highMotionFrames >= SPOOF_MOTION_TRIGGER_FRAMES;
+
+            if (
+              state.spoofRiskFrames >= SPOOF_RISK_HARD_FAIL_FRAMES ||
+              state.highMotionFrames >= SPOOF_RISK_HARD_FAIL_FRAMES
+            ) {
+              state.spoofDetected = true;
+            }
+            if (
+              state.spoofSafeFrames >= SPOOF_SAFE_CLEAR_FRAMES &&
+              !spoofRiskHigh &&
+              state.highMotionFrames === 0
+            ) {
+              state.spoofDetected = false;
+            }
 
             const blinkScore = Math.min(1, state.blinkCount / BLINK_TARGET);
             const livenessFeatures = {
@@ -1872,7 +1956,7 @@ async function runCameraLivenessAndMatch() {
               stableGateReady &&
               confidence >= MIN_TRACKING_CONFIDENCE &&
               blinkPassed &&
-              movementOrTimePassed &&
+              !spoofRiskHigh &&
               !state.spoofDetected;
 
             if (state.livenessVerified) {
@@ -1882,6 +1966,8 @@ async function runCameraLivenessAndMatch() {
             let livenessText = "Initializing liveness...";
             if (state.livenessVerified) {
               livenessText = "Verifying...";
+            } else if (state.spoofDetected || spoofRiskHigh) {
+              livenessText = "Spoof suspected: keep full live face in frame";
             } else if (confidence < MIN_TRACKING_CONFIDENCE) {
               livenessText = "Align your face in the frame";
             } else if (!stableGateReady) {
@@ -1896,10 +1982,12 @@ async function runCameraLivenessAndMatch() {
               }
             } else if (!blinkPassed) {
               livenessText = "Please blink your eyes";
-            } else if (!movementPassed) {
-              livenessText = "Turn your head left or right";
             } else {
               livenessText = "Verifying...";
+            }
+
+            if (state.spoofDetected && !state.authInProgress) {
+              throw new Error("Spoof detected. Keep face stable and retry.");
             }
 
             updateCameraStatusUI({
@@ -1913,22 +2001,23 @@ async function runCameraLivenessAndMatch() {
             if (!stableGateReady) failReasons.push("stability_gate");
             if (!runtimeReady) failReasons.push("runtime_gate");
             if (!blinkPassed) failReasons.push("blink_missing");
-            if (blinkPassed && !movementOrTimePassed) failReasons.push("movement_missing");
+            if (spoofRiskHigh || state.spoofDetected) failReasons.push("spoof_risk");
+            if (state.highMotionFrames >= SPOOF_MOTION_TRIGGER_FRAMES) failReasons.push("high_motion");
             if (!blinkInfo.valid) failReasons.push(blinkInfo.reason || "ear_invalid");
 
             drawOverlay(
               detection.detection,
               state.livenessVerified
                 ? "Verifying..."
+                : spoofRiskHigh
+                ? "Spoof suspected"
                 : !blinkPassed
                 ? "Please blink your eyes"
-                : !movementPassed
-                ? "Turn your head left or right"
                 : `Face detected ${confidenceText}`
             );
 
             logStep(
-              `frame conf=${confidenceText} ear_raw=${Number.isFinite(rawEAR) ? rawEAR.toFixed(3) : "n/a"} ear_smooth=${Number.isFinite(smoothEAR) ? smoothEAR.toFixed(3) : "n/a"} ear_drop=${Number.isFinite(blinkInfo.earDrop) ? blinkInfo.earDrop.toFixed(3) : "n/a"} close_th=${blinkInfo.thresholds?.close?.toFixed ? blinkInfo.thresholds.close.toFixed(3) : "n/a"} open_th=${blinkInfo.thresholds?.open?.toFixed ? blinkInfo.thresholds.open.toFixed(3) : "n/a"} phase=${blinkInfo.phase} blink=${state.blinkCount} motion=${motion.toFixed(4)} face_ratio=${faceAreaRatio.toFixed(3)} spoof_risk=${state.spoofRiskFrames} move_x=${Number.isFinite(movementInfo.deltaX) ? movementInfo.deltaX.toFixed(4) : "n/a"} fail=${failReasons.length ? failReasons.join("|") : "none"}`
+              `frame conf=${confidenceText} ear_raw=${Number.isFinite(rawEAR) ? rawEAR.toFixed(3) : "n/a"} ear_smooth=${Number.isFinite(smoothEAR) ? smoothEAR.toFixed(3) : "n/a"} ear_drop=${Number.isFinite(blinkInfo.earDrop) ? blinkInfo.earDrop.toFixed(3) : "n/a"} close_th=${blinkInfo.thresholds?.close?.toFixed ? blinkInfo.thresholds.close.toFixed(3) : "n/a"} open_th=${blinkInfo.thresholds?.open?.toFixed ? blinkInfo.thresholds.open.toFixed(3) : "n/a"} phase=${blinkInfo.phase} blink=${state.blinkCount} motion=${motion.toFixed(4)} area_delta=${areaDelta.toFixed(4)} face_ratio=${faceAreaRatio.toFixed(3)} spoof_risk=${state.spoofRiskFrames} high_motion=${state.highMotionFrames} move_x=${Number.isFinite(movementInfo.deltaX) ? movementInfo.deltaX.toFixed(4) : "n/a"} fail=${failReasons.length ? failReasons.join("|") : "none"}`
             );
 
             if (state.livenessVerified && !state.authInProgress) {
