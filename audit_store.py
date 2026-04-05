@@ -29,15 +29,33 @@ class SQLiteAuditStore:
                     aadhaar TEXT,
                     stage TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    details_json TEXT
+                    details_json TEXT,
+                    event_type TEXT NOT NULL DEFAULT 'auth',
+                    severity TEXT NOT NULL DEFAULT 'info'
                 )
                 """
             )
+            # Backward-compatible schema evolution for older DB files.
+            existing = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(auth_audit_events)").fetchall()
+            }
+            if "event_type" not in existing:
+                conn.execute(
+                    "ALTER TABLE auth_audit_events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'auth'"
+                )
+            if "severity" not in existing:
+                conn.execute(
+                    "ALTER TABLE auth_audit_events ADD COLUMN severity TEXT NOT NULL DEFAULT 'info'"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_auth_audit_ts ON auth_audit_events(ts DESC)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_auth_audit_session ON auth_audit_events(session_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_auth_audit_stage_status ON auth_audit_events(stage, status)"
             )
             conn.commit()
         self._initialized = True
@@ -50,6 +68,8 @@ class SQLiteAuditStore:
         aadhaar: str = "",
         stage: str,
         status: str,
+        event_type: str = "auth",
+        severity: str = "info",
         details: dict | None = None,
     ) -> None:
         if not self._initialized:
@@ -59,8 +79,8 @@ class SQLiteAuditStore:
             conn.execute(
                 """
                 INSERT INTO auth_audit_events
-                (ts, request_id, session_id, aadhaar, stage, status, details_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (ts, request_id, session_id, aadhaar, stage, status, details_json, event_type, severity)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(),
@@ -70,6 +90,8 @@ class SQLiteAuditStore:
                     str(stage),
                     str(status),
                     payload,
+                    str(event_type or "auth"),
+                    str(severity or "info"),
                 ),
             )
             conn.commit()
@@ -83,7 +105,7 @@ class SQLiteAuditStore:
             if session_id:
                 rows = conn.execute(
                     """
-                    SELECT id, ts, request_id, session_id, aadhaar, stage, status, details_json
+                    SELECT id, ts, request_id, session_id, aadhaar, stage, status, details_json, event_type, severity
                     FROM auth_audit_events
                     WHERE session_id = ?
                     ORDER BY id DESC
@@ -94,7 +116,7 @@ class SQLiteAuditStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT id, ts, request_id, session_id, aadhaar, stage, status, details_json
+                    SELECT id, ts, request_id, session_id, aadhaar, stage, status, details_json, event_type, severity
                     FROM auth_audit_events
                     ORDER BY id DESC
                     LIMIT ?
@@ -120,6 +142,8 @@ class SQLiteAuditStore:
                     "aadhaar": row["aadhaar"] or "",
                     "stage": row["stage"],
                     "status": row["status"],
+                    "event_type": row["event_type"] or "auth",
+                    "severity": row["severity"] or "info",
                     "details": details,
                 }
             )

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import logging
 import os
 import pickle
 import secrets
@@ -23,6 +24,7 @@ from encryption import (
     generate_model_blob,
     wrap_model_content_key,
 )
+from auth_repository import SQLiteAuthRepository
 from audit_store import SQLiteAuditStore
 from session_store import InMemorySessionStore
 
@@ -52,6 +54,14 @@ MODEL_CACHE = {}
 ENCODINGS_CACHE = {}
 RATE_LIMIT_STATE = {}
 AUDIT_STORE = SQLiteAuditStore(AUDIT_DB_PATH)
+AUTH_REPO = SQLiteAuthRepository(AUDIT_DB_PATH)
+
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+LOGGER = logging.getLogger("uidai-auth")
 
 try:
     import cv2
@@ -98,7 +108,14 @@ def log_request():
     g.session_id = str(session_id).strip()
     if not app.config["PRODUCTION_MODE"]:
         sid_hint = f" session={g.session_id[:8]}..." if g.session_id else ""
-        print(f"[request] id={g.request_id} ip={remote}{sid_hint} {request.method} {request.path}")
+        LOGGER.info(
+            "[request] id=%s ip=%s%s %s %s",
+            g.request_id,
+            remote,
+            sid_hint,
+            request.method,
+            request.path,
+        )
 
 
 @app.after_request
@@ -117,7 +134,7 @@ def log_event(message: str) -> None:
     if app.config["PRODUCTION_MODE"]:
         return
     request_id = getattr(g, "request_id", "-")
-    print(f"[log] id={request_id} {message}")
+    LOGGER.info("[log] id=%s %s", request_id, message)
 
 
 def audit_event(
@@ -132,23 +149,99 @@ def audit_event(
         session_id = str((session or {}).get("id", "")) if session else ""
         resolved_aadhaar = str(aadhaar or (session or {}).get("aadhaar", ""))
         request_id = getattr(g, "request_id", "")
+        severity = _severity_for_status(status)
         AUDIT_STORE.log_event(
             request_id=request_id,
             session_id=session_id,
             aadhaar=resolved_aadhaar,
             stage=stage,
             status=status,
+            event_type=stage,
+            severity=severity,
             details=details or {},
         )
+        if session_id:
+            persist_session_state(
+                session_id=session_id,
+                aadhaar=resolved_aadhaar,
+                stage=stage,
+                status=status,
+                ttl_seconds=SESSION_TTL_SECONDS,
+                details=details or {},
+                last_error="" if severity == "info" else str((details or {}).get("reason", status)),
+            )
     except Exception as exc:  # pragma: no cover - audit logging must not break auth flow
         if not app.config["PRODUCTION_MODE"]:
             log_event(f"audit_log_failed stage={stage} error={exc}")
 
 
+def _severity_for_status(status: str) -> str:
+    status_lower = str(status or "").lower()
+    if status_lower in {"ok", "passed", "success"}:
+        return "info"
+    if status_lower in {"failed", "invalid", "blocked", "expired", "session_expired"}:
+        return "error"
+    return "warning"
+
+
+def persist_session_state(
+    *,
+    session_id: str,
+    aadhaar: str,
+    stage: str,
+    status: str,
+    ttl_seconds: int | None = None,
+    details: dict | None = None,
+    last_error: str = "",
+) -> None:
+    """Best-effort persistence for auth session telemetry without breaking auth flow."""
+    if not session_id:
+        return
+    try:
+        AUTH_REPO.update_session(
+            session_id,
+            stage=stage,
+            status=status,
+            ttl_seconds=ttl_seconds,
+            request_id=getattr(g, "request_id", ""),
+            metadata=details,
+            last_error=last_error,
+        )
+    except Exception as exc:  # pragma: no cover - persistence should never break auth flow
+        if not app.config["PRODUCTION_MODE"]:
+            log_event(f"session_state_persist_failed session={session_id[:8]}... error={exc}")
+
+
+def persist_user_record(aadhaar: str, full_name: str) -> None:
+    if not aadhaar:
+        return
+    try:
+        AUTH_REPO.upsert_user(aadhaar, full_name)
+    except Exception as exc:  # pragma: no cover - persistence should never break auth flow
+        if not app.config["PRODUCTION_MODE"]:
+            log_event(f"user_persist_failed aadhaar={aadhaar} error={exc}")
+
+
 def cleanup_sessions() -> None:
-    removed = SESSION_STORE.cleanup_expired(SESSION_TTL_SECONDS, created_at_key="last_activity")
+    expired_ids = SESSION_STORE.pop_expired_session_ids(
+        SESSION_TTL_SECONDS, created_at_key="last_activity"
+    )
+    removed = len(expired_ids)
     if removed:
+        for sid in expired_ids:
+            persist_session_state(
+                session_id=sid,
+                aadhaar="",
+                stage="session_cleanup",
+                status="expired",
+                last_error="session_ttl_expired",
+            )
         log_event(f"session_cleanup removed={removed} ttl_seconds={SESSION_TTL_SECONDS}")
+    try:
+        AUTH_REPO.mark_expired_sessions()
+    except Exception as exc:  # pragma: no cover - metadata sweep should not break flow
+        if not app.config["PRODUCTION_MODE"]:
+            log_event(f"session_repo_expiry_sweep_failed error={exc}")
 
 
 def create_captcha() -> tuple[str, str]:
@@ -180,8 +273,23 @@ def get_session(session_id: str):
     session = SESSION_STORE.get(str(session_id))
     if not session:
         log_event(f"session_lookup miss session={str(session_id)[:8]}...")
+        persist_session_state(
+            session_id=str(session_id),
+            aadhaar="",
+            stage="session_lookup",
+            status="session_expired",
+            last_error="session_missing",
+        )
         return None
     session["last_activity"] = time.time()
+    persist_session_state(
+        session_id=str(session_id),
+        aadhaar=str(session.get("aadhaar", "")),
+        stage="session_active",
+        status="active",
+        ttl_seconds=SESSION_TTL_SECONDS,
+        details={"last_activity": session["last_activity"]},
+    )
     log_event(f"session_touch session={str(session_id)[:8]}...")
     return session
 
@@ -300,10 +408,19 @@ def initialize_model_cache() -> None:
 def require_verified_session(session_id: str):
     session = get_session(session_id)
     if session and session.get("blocked"):
+        audit_event(stage="session_guard", status="blocked", session=session)
         return None, (jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403)
     if not session or not session.get("passkey_verified"):
+        audit_event(
+            stage="session_guard",
+            status="passkey_required",
+            session=session or None,
+            aadhaar=(session or {}).get("aadhaar", ""),
+            details={"reason": "passkey_not_verified"},
+        )
         return None, (jsonify({"ok": False, "error": "Passkey validation required."}), 403)
     if not session.get("shared_key"):
+        audit_event(stage="session_guard", status="channel_not_initialized", session=session)
         return None, (jsonify({"ok": False, "error": "Session key not initialized."}), 403)
     return session, None
 
@@ -407,6 +524,20 @@ def start_session():
         "blocked": False,
     }
     SESSION_STORE.set(session_id, session_payload)
+    persist_user_record(aadhaar, session_payload["username"])
+    try:
+        AUTH_REPO.create_session(
+            session_id=session_id,
+            aadhaar=aadhaar,
+            stage="session_start",
+            status="ok",
+            ttl_seconds=SESSION_TTL_SECONDS,
+            request_id=getattr(g, "request_id", ""),
+            metadata={"captcha_length": len(captcha_answer)},
+        )
+    except Exception as exc:  # pragma: no cover - persistence should never break auth flow
+        if not app.config["PRODUCTION_MODE"]:
+            log_event(f"session_create_persist_failed session={session_id[:8]}... error={exc}")
     log_event(f"session_created aadhaar={aadhaar} session={session_id[:8]}...")
     audit_event(
         stage="session_start",
@@ -879,12 +1010,17 @@ def identity_match():
     matched = min_distance <= tolerance
     elapsed_ms = int((time.time() - started_at) * 1000)
 
-    print(
-        "[identity] "
-        f"aadhaar={aadhaar} vectors={len(enrolled)} faces={len(face_locations)} "
-        f"distance={min_distance:.4f} tolerance={tolerance:.3f} matched={matched} "
-        f"time_ms={elapsed_ms}"
-    )
+    if not app.config["PRODUCTION_MODE"]:
+        LOGGER.info(
+            "[identity] aadhaar=%s vectors=%s faces=%s distance=%.4f tolerance=%.3f matched=%s time_ms=%s",
+            aadhaar,
+            len(enrolled),
+            len(face_locations),
+            min_distance,
+            tolerance,
+            matched,
+            elapsed_ms,
+        )
 
     return jsonify(
         {
@@ -980,24 +1116,30 @@ def choose_runtime_port() -> int:
     if is_port_available(configured_port):
         return configured_port
     if configured_port != 8000 and is_port_available(8000):
-        print(f"Port {configured_port} is busy. Switching to 8000.")
+        LOGGER.warning("Port %s is busy. Switching to 8000.", configured_port)
         return 8000
     return configured_port
 
 
 AUDIT_STORE.initialize()
+AUTH_REPO.initialize()
+AUTH_REPO.mark_expired_sessions()
 initialize_model_cache()
 encodings_ok, encodings_message = load_encodings_cache()
 if encodings_ok:
     total_vectors = sum(len(vectors) for vectors in ENCODINGS_CACHE.values())
-    print(f"[startup] loaded Aadhaar encodings: users={len(ENCODINGS_CACHE)} vectors={total_vectors}")
+    LOGGER.info(
+        "[startup] loaded Aadhaar encodings: users=%s vectors=%s",
+        len(ENCODINGS_CACHE),
+        total_vectors,
+    )
 else:
-    print(f"[startup] warning: {encodings_message}")
+    LOGGER.warning("[startup] warning: %s", encodings_message)
 
 
 if __name__ == "__main__":
     runtime_port = choose_runtime_port()
     debug_mode = os.environ.get("FLASK_DEBUG", "0") == "1" and not app.config["PRODUCTION_MODE"]
-    print("Starting UIDAI browser-based secure face auth backend...")
-    print(f"Backend on http://127.0.0.1:{runtime_port} and http://localhost:{runtime_port}")
+    LOGGER.info("Starting UIDAI browser-based secure face auth backend...")
+    LOGGER.info("Backend on http://127.0.0.1:%s and http://localhost:%s", runtime_port, runtime_port)
     app.run(host="0.0.0.0", port=runtime_port, debug=debug_mode)

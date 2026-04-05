@@ -3,4 +3,8 @@ numpy==1.26.4
 cryptography==44.0.1
 pycryptodome==3.21.0
 flask-cors==5.0.1
+asgiref==3.8.1
+gunicorn==23.0.0
+uvicorn==0.34.0
 pytest==8.3.5
+pytest-cov==5.0.0

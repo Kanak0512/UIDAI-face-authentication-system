@@ -25,8 +25,13 @@ class InMemorySessionStore:
             self._data.pop(session_id, None)
 
     def cleanup_expired(self, ttl_seconds: int, created_at_key: str = "created_at") -> int:
+        expired = self.pop_expired_session_ids(ttl_seconds, created_at_key=created_at_key)
+        return len(expired)
+
+    def pop_expired_session_ids(
+        self, ttl_seconds: int, created_at_key: str = "created_at"
+    ) -> list[str]:
         now = time.time()
-        removed = 0
         with self._lock:
             expired = [
                 sid
@@ -35,10 +40,8 @@ class InMemorySessionStore:
             ]
             for sid in expired:
                 self._data.pop(sid, None)
-                removed += 1
-        return removed
+        return expired
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._data)
-

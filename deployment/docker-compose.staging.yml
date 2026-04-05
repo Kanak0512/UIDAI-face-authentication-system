@@ -1,0 +1,20 @@
+version: "3.9"
+services:
+  uidai-auth-staging:
+    build: ..
+    container_name: uidai-auth-staging
+    env_file:
+      - ../.env.example
+    environment:
+      PRODUCTION_MODE: "0"
+      DEMO_MODE: "1"
+      PORT: "8000"
+      AUDIT_DB_FILE: "/data/auth_audit.db"
+    volumes:
+      - uidai-auth-staging-data:/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+volumes:
+  uidai-auth-staging-data:
