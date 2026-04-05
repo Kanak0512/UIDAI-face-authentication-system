@@ -47,6 +47,7 @@ jobs:
       - name: Run tests
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           python -m pytest -q tests -p pytest_cov --cov=. --cov-report=term-missing --cov-report=xml
 
