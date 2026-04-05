@@ -1,0 +1,7 @@
+Issue Key,Summary,Description,Type,Priority,Status,Owner
+AUTH-101,SQLite repository layer for users and sessions,Create repository pattern tables and integrate with existing auth flow,Task,High,To Do,Backend
+AUTH-102,E2E authentication test coverage,Add tests for session start captcha key verify and auth result path,Task,High,To Do,QA
+AUTH-103,Security tamper and replay tests,Validate wrapped key replay and tampering rejection,Task,High,To Do,Security
+AUTH-104,API logging and error handling polish,Standardize request logging and non-breaking error behavior,Task,Medium,To Do,Backend
+AUTH-105,Deployment readiness assets,Add Dockerfile gunicorn config and environment templates,Task,High,To Do,DevOps
+AUTH-106,Branching and PR governance,Define feature->develop->main policy with merge checklist,Task,Medium,To Do,Lead
