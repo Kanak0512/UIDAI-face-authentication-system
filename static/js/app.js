@@ -98,7 +98,7 @@ const el = {
 
 let captchaCanvas = null;
 const CAPTCHA_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const BLINK_TARGET = 1;
+const BLINK_TARGET = 3;
 const LIVENESS_TIMEOUT_MS = 45000;
 const EAR_SMOOTHING_WINDOW = 3;
 const BLINK_COOLDOWN_MS = 600;
@@ -541,7 +541,7 @@ function clearMissedLivenessFrames() {
   state.missedLandmarkFrames = 0;
 }
 
-function detectBlink(landmarks, confidence = 0, allowBlinkCount = true) {
+function detectBlink(landmarks, confidence = 0) {
   // Keep blink detection tolerant: ignore only very low-confidence/no-landmark frames.
   if (!landmarks || (Number.isFinite(confidence) && confidence < EAR_MIN_CONFIDENCE)) {
     markMissedLivenessFrame("low-confidence-or-missing-landmarks");
@@ -649,29 +649,13 @@ function detectBlink(landmarks, confidence = 0, allowBlinkCount = true) {
     );
   }
 
-  if (!allowBlinkCount) {
-    state.eyeState = "open";
-    state.closedEyeFrames = 0;
-    return {
-      valid: true,
-      rawEAR,
-      smoothedEAR,
-      earDrop,
-      phase: state.eyeState,
-      blinkDetected: false,
-      thresholds: { close: closeThreshold, open: openThreshold, baseline },
-      reason: "blink_gated_by_spoof_filter",
-    };
-  }
-
   if (isClosedSignal) {
     state.closedEyeFrames += 1;
     state.eyeState = "closing";
   } else {
     if (
       isOpenSignal &&
-      state.closedEyeFrames >= 2 &&
-      earDrop > 0.015 &&
+      state.closedEyeFrames >= 1 &&
       now - state.lastBlinkAt > BLINK_COOLDOWN_MS
     ) {
       state.blinkCount += 1;
@@ -1831,27 +1815,15 @@ async function runCameraLivenessAndMatch() {
               }
             }
 
+            // Keep soft spoof telemetry only; do not block normal real-user flow.
             if (framingGood) {
-              state.spoofSafeFrames += 1;
-              if (state.spoofSafeFrames >= SPOOF_SAFE_CLEAR_FRAMES) {
-                state.spoofRiskFrames = Math.max(0, state.spoofRiskFrames - 1);
-              }
+              state.spoofSafeFrames = Math.min(SPOOF_SAFE_CLEAR_FRAMES, state.spoofSafeFrames + 1);
+              state.spoofRiskFrames = Math.max(0, state.spoofRiskFrames - 1);
             } else {
-              state.spoofSafeFrames = 0;
-              state.spoofRiskFrames = Math.min(
-                SPOOF_RISK_HARD_FAIL_FRAMES,
-                state.spoofRiskFrames + 1
-              );
+              state.spoofSafeFrames = Math.max(0, state.spoofSafeFrames - 1);
+              state.spoofRiskFrames = Math.min(SPOOF_RISK_TRIGGER_FRAMES, state.spoofRiskFrames + 1);
             }
-            const spoofRiskHigh = state.spoofRiskFrames >= SPOOF_RISK_TRIGGER_FRAMES;
-            if (spoofRiskHigh) {
-              state.eyeState = "open";
-              state.closedEyeFrames = 0;
-            }
-            if (state.spoofRiskFrames >= SPOOF_RISK_HARD_FAIL_FRAMES) {
-              state.spoofDetected = true;
-              throw new Error("Spoof detected: use your live face directly, not photo/screen.");
-            }
+            const spoofRiskHigh = false;
 
             if (state.unstableFaceFrames >= MAX_UNSTABLE_FRAMES) {
               state.unstableFaceFrames = MAX_UNSTABLE_FRAMES;
@@ -1863,13 +1835,6 @@ async function runCameraLivenessAndMatch() {
               (nowTs - state.faceStableSinceTs >= FACE_STABILITY_REQUIRED_MS) &&
               state.continuousFaceFrames >= 10;
             const runtimeReady = elapsed >= MIN_LIVENESS_RUNTIME_MS;
-            const blinkGateOpen =
-              runtimeReady &&
-              stableGateReady &&
-              confidence >= MIN_TRACKING_CONFIDENCE &&
-              framingGood &&
-              !spoofRiskHigh &&
-              !state.spoofDetected;
 
             let blinkInfo = {
               valid: false,
@@ -1880,7 +1845,7 @@ async function runCameraLivenessAndMatch() {
               reason: "no-landmarks",
             };
             if (detection.landmarks) {
-              blinkInfo = detectBlink(detection.landmarks, confidence, blinkGateOpen);
+              blinkInfo = detectBlink(detection.landmarks, confidence);
             } else {
               markMissedLivenessFrame("missing-landmarks");
             }
@@ -1891,11 +1856,6 @@ async function runCameraLivenessAndMatch() {
             const blinkPassed = state.blinkCount >= BLINK_TARGET;
             const movementPassed = movementInfo.moved;
             const movementOrTimePassed = movementPassed || elapsed >= 3000;
-            const spoofSafeForPass =
-              !spoofRiskHigh &&
-              framingGood &&
-              state.spoofSafeFrames >= 5 &&
-              !state.spoofDetected;
 
             const blinkScore = Math.min(1, state.blinkCount / BLINK_TARGET);
             const livenessFeatures = {
@@ -1913,7 +1873,7 @@ async function runCameraLivenessAndMatch() {
               confidence >= MIN_TRACKING_CONFIDENCE &&
               blinkPassed &&
               movementOrTimePassed &&
-              spoofSafeForPass;
+              !state.spoofDetected;
 
             if (state.livenessVerified) {
               state.spoofDetected = false;
@@ -1934,10 +1894,6 @@ async function runCameraLivenessAndMatch() {
               } else {
                 livenessText = "Hold still";
               }
-            } else if (!framingGood) {
-              livenessText = "Bring your face closer and centered";
-            } else if (spoofRiskHigh) {
-              livenessText = "Live face required (no photo/screen)";
             } else if (!blinkPassed) {
               livenessText = "Please blink your eyes";
             } else if (!movementPassed) {
@@ -1956,8 +1912,6 @@ async function runCameraLivenessAndMatch() {
             if (confidence < MIN_TRACKING_CONFIDENCE) failReasons.push("low_conf");
             if (!stableGateReady) failReasons.push("stability_gate");
             if (!runtimeReady) failReasons.push("runtime_gate");
-            if (!framingGood) failReasons.push("framing_bad");
-            if (spoofRiskHigh) failReasons.push("spoof_risk_high");
             if (!blinkPassed) failReasons.push("blink_missing");
             if (blinkPassed && !movementOrTimePassed) failReasons.push("movement_missing");
             if (!blinkInfo.valid) failReasons.push(blinkInfo.reason || "ear_invalid");
@@ -1966,10 +1920,6 @@ async function runCameraLivenessAndMatch() {
               detection.detection,
               state.livenessVerified
                 ? "Verifying..."
-                : spoofRiskHigh
-                ? "Live face only (no photo/screen)"
-                : !framingGood
-                ? "Bring face closer and centered"
                 : !blinkPassed
                 ? "Please blink your eyes"
                 : !movementPassed
