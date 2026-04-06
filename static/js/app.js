@@ -2124,11 +2124,8 @@ async function refreshCaptcha() {
 
 async function validateCaptcha(answer) {
   const userAnswer = String(answer || "").trim().toUpperCase();
-  const expected = String(state.captchaText || "").toUpperCase();
-  if (!userAnswer || userAnswer !== expected) {
-    setStatus("Invalid CAPTCHA", "error", false);
-    await refreshCaptcha();
-    throw new Error("Invalid CAPTCHA");
+  if (!userAnswer) {
+    throw new Error("Enter CAPTCHA.");
   }
 
   const { res, payload } = await fetchJson("/api/captcha/verify", {
@@ -2169,19 +2166,27 @@ async function fetchKeyPacket() {
 }
 
 async function openDecryptionKeyPopup() {
-  const { keyPacket, payload } = await fetchKeyPacket();
-  state.expectedPasskey = String(keyPacket.passkey || "");
-  if (!state.expectedPasskey) throw new Error("Decryption key packet missing passkey.");
+  const { keyPacket } = await fetchKeyPacket();
+  const issuedPasskey = String(keyPacket.passkey || "");
+  if (!issuedPasskey) throw new Error("Decryption key packet missing passkey.");
 
-  el.deliveredPasskey.textContent = payload.demo_note ? state.expectedPasskey : "******";
-  el.passkeyInput.value = state.expectedPasskey;
+  // Keep key hidden in UI, but autofill in masked input for smooth flow.
+  state.expectedPasskey = "";
+  el.deliveredPasskey.textContent = "******";
+  el.passkeyInput.type = "password";
+  el.passkeyInput.value = issuedPasskey;
+  el.passkeyInput.readOnly = true;
   el.passkeyInput.disabled = false;
   el.passkeyBtn.disabled = false;
   state.attemptsLeft = 3;
   startKeyTimer(state.keyExpirySeconds);
   openPopup(el.passkeyPanel);
   setTimeout(() => el.passkeyInput.focus(), 40);
-  setStatus(`Key received. Confirm within ${state.keyExpirySeconds} seconds.`, "success", false);
+  setStatus(
+    `Enter one-time secure key (expires in ${state.keyExpirySeconds} seconds).`,
+    "success",
+    false
+  );
 }
 
 async function confirmKey() {
@@ -2189,34 +2194,29 @@ async function confirmKey() {
   if (state.countdown <= 0) {
     throw new Error("Key expired. Click Face Authentication to request a new key.");
   }
-  const enteredKey = el.passkeyInput.value.trim();
+  let enteredKey = el.passkeyInput.value.trim();
   if (!enteredKey) {
     throw new Error("Enter decryption key.");
   }
 
   const { res, payload } = await verifyPasskeyWithFallback(enteredKey);
+  enteredKey = "";
 
   if (!res.ok || !payload.ok) {
     if (typeof payload.remaining_attempts === "number") {
       state.attemptsLeft = payload.remaining_attempts;
       updateAttemptTimerText();
     }
-    if (payload.code === "passkey_expired") {
-      stopKeyTimer();
-      closePopup(el.passkeyPanel);
-      state.expectedPasskey = "";
-      state.sessionKey = null;
-      setStatus("Key expired. Requesting a new key...", "loading", true);
-      await openDecryptionKeyPopup();
-      return;
-    }
     if (payload.locked || state.attemptsLeft <= 0) {
+      el.passkeyInput.value = "";
       blockUserAsBot("3 incorrect attempts. User marked as BOT and blocked.");
       return;
     }
-    throw new Error(payload.error || "Invalid key.");
+    throw new Error(payload.error || "Passkey verification failed.");
   }
 
+  state.expectedPasskey = "";
+  el.passkeyInput.value = "";
   stopKeyTimer();
   closePopup(el.passkeyPanel);
   logStep("Key verified");
