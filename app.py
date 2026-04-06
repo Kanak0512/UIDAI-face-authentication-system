@@ -513,6 +513,7 @@ def start_session():
         "created_at": time.time(),
         "last_activity": time.time(),
         "captcha_answer": captcha_answer,
+        "captcha_attempts": 0,
         "captcha_verified": False,
         "server_ecdh_key": server_ecdh_key,
         "hkdf_salt": secrets.token_bytes(16),
@@ -583,6 +584,15 @@ def verify_captcha():
     if session.get("blocked"):
         audit_event(stage="captcha_verify", status="blocked", session=session)
         return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
+    if int(session.get("captcha_attempts", 0)) >= 3:
+        session["blocked"] = True
+        audit_event(
+            stage="captcha_verify",
+            status="blocked",
+            session=session,
+            details={"reason": "captcha_attempts_exhausted"},
+        )
+        return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
 
     answer = str(payload.get("answer", "")).strip().upper()
     if not answer:
@@ -595,9 +605,26 @@ def verify_captcha():
         return jsonify({"ok": False, "error": "Invalid CAPTCHA answer."}), 400
 
     if answer != str(session["captcha_answer"]).upper():
-        audit_event(stage="captcha_verify", status="failed", session=session)
+        session["captcha_attempts"] = int(session.get("captcha_attempts", 0)) + 1
+        attempts = int(session.get("captcha_attempts", 0))
+        if attempts >= 3:
+            session["blocked"] = True
+            audit_event(
+                stage="captcha_verify",
+                status="blocked",
+                session=session,
+                details={"reason": "captcha_attempts_exhausted", "attempts": attempts},
+            )
+            return jsonify({"ok": False, "error": "Session blocked due to suspicious activity."}), 403
+        audit_event(
+            stage="captcha_verify",
+            status="failed",
+            session=session,
+            details={"attempts": attempts},
+        )
         return jsonify({"ok": False, "error": "CAPTCHA failed. Access denied."}), 403
 
+    session["captcha_attempts"] = 0
     session["captcha_verified"] = True
     audit_event(stage="captcha_verify", status="ok", session=session)
     return jsonify({"ok": True})
@@ -667,6 +694,8 @@ def get_passkey():
     session["passkey_issued_at"] = time.time()
     session["passkey_attempts"] = 0
     session["passkey_verified"] = False
+    session["passkey_used"] = False
+    session["passkey_session_id"] = str(session.get("id", ""))
 
     secure_packet = encrypt_json_for_transport(
         {
@@ -698,17 +727,51 @@ def get_passkey():
 @rate_limit("passkey_validate", limit=30, window_seconds=60)
 def validate_passkey():
     payload = request.get_json(force=True)
-    session = get_session(str(payload.get("session_id", "")))
+    requested_session_id = str(payload.get("session_id", ""))
+    session = get_session(requested_session_id)
     if not session or not session.get("shared_key"):
         audit_event(
             stage="passkey_verify",
             status="channel_not_initialized",
             details={"reason": "missing_shared_key"},
         )
-        return jsonify({"ok": False, "error": "Passkey channel not initialized."}), 403
+        return jsonify({"ok": False, "error": "Passkey verification failed."}), 403
     if session.get("blocked"):
         audit_event(stage="passkey_verify", status="blocked", session=session)
-        return jsonify({"ok": False, "error": "Session blocked due to suspicious activity.", "locked": True}), 403
+        return jsonify({"ok": False, "error": "Passkey verification failed.", "locked": True}), 403
+    if str(session.get("id", "")) != requested_session_id:
+        audit_event(
+            stage="passkey_verify",
+            status="session_mismatch",
+            session=session,
+            details={"reason": "session_id_mismatch"},
+        )
+        return jsonify({"ok": False, "error": "Passkey verification failed.", "locked": False}), 403
+    if str(session.get("passkey_session_id", session.get("id", ""))) != requested_session_id:
+        audit_event(
+            stage="passkey_verify",
+            status="session_mismatch",
+            session=session,
+            details={"reason": "passkey_session_binding_mismatch"},
+        )
+        return jsonify({"ok": False, "error": "Passkey verification failed.", "locked": False}), 403
+    if int(session.get("passkey_attempts", 0)) >= MAX_PASSKEY_ATTEMPTS:
+        session["blocked"] = True
+        audit_event(
+            stage="passkey_verify",
+            status="blocked",
+            session=session,
+            details={"reason": "attempts_exhausted_precheck"},
+        )
+        return jsonify({"ok": False, "error": "Passkey verification failed.", "locked": True}), 403
+    if session.get("passkey_used"):
+        audit_event(
+            stage="passkey_verify",
+            status="replay_blocked",
+            session=session,
+            details={"reason": "passkey_already_used"},
+        )
+        return jsonify({"ok": False, "error": "Passkey verification failed.", "locked": True}), 403
     if time.time() - float(session.get("passkey_issued_at", 0)) > PASSKEY_TTL_SECONDS:
         session["passkey"] = None
         session["passkey_verified"] = False
@@ -720,8 +783,8 @@ def validate_passkey():
             jsonify(
                 {
                     "ok": False,
-                    "error": "Decryption key expired. Request a new key.",
-                    "code": "passkey_expired",
+                    "error": "Passkey verification failed.",
+                    "code": "verification_failed",
                     "locked": False,
                 }
             ),
@@ -736,7 +799,7 @@ def validate_passkey():
             session["blocked"] = True
             log_event(f"passkey_blocked session={session['id'][:8]}... attempts_exhausted")
             audit_event(stage="passkey_verify", status="blocked", session=session)
-            return jsonify({"ok": False, "error": "Maximum passkey attempts exceeded. User flagged as BOT.", "locked": True}), 403
+            return jsonify({"ok": False, "error": "Passkey verification failed.", "locked": True}), 403
         log_event(
             f"passkey_invalid session={session['id'][:8]}... remaining={remaining}"
         )
@@ -746,10 +809,13 @@ def validate_passkey():
             session=session,
             details={"remaining_attempts": remaining},
         )
-        return jsonify({"ok": False, "error": "Incorrect passkey.", "remaining_attempts": remaining}), 403
+        return jsonify({"ok": False, "error": "Passkey verification failed.", "remaining_attempts": remaining}), 403
 
     session["passkey_attempts"] = 0
     session["passkey_verified"] = True
+    session["passkey_used"] = True
+    session["passkey"] = None
+    session["passkey_issued_at"] = 0
     log_event(f"passkey_verified session={session['id'][:8]}...")
     audit_event(stage="passkey_verify", status="ok", session=session)
     return jsonify({"ok": True, "remaining_attempts": MAX_PASSKEY_ATTEMPTS})
